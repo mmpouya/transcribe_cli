@@ -1,0 +1,191 @@
+"""CLI entrypoint for the batch audio transcription pipeline."""
+
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+from pathlib import Path
+
+from dotenv import load_dotenv
+from google import genai
+from rich.console import Console
+from rich.table import Table
+
+from transcriber.config import DEFAULT_FALLBACK_MODELS, PipelineConfig
+from transcriber.gemini_client import list_audio_capable_models
+from transcriber.pipeline import run_pipeline
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Create CLI argument parser."""
+    parser = argparse.ArgumentParser(
+        prog="gemini-transcribe",
+        description=(
+            "Transcribe long audio and video files with Gemini using silence-aware chunking, "
+            "tail recovery, checkpoint resume, and automatic model fallback."
+        ),
+    )
+    parser.add_argument(
+        "-i",
+        "--input",
+        "--voices-dir",
+        dest="voices_dir",
+        type=Path,
+        default=Path("voices"),
+        help="Input directory containing audio/video files (default: voices).",
+    )
+    parser.add_argument(
+        "-o",
+        "--output",
+        "--output-dir",
+        dest="output_dir",
+        type=Path,
+        default=Path("transcripts"),
+        help="Output directory for generated transcripts (default: transcripts).",
+    )
+    parser.add_argument(
+        "-m",
+        "--model",
+        default="gemini-3.5-flash",
+        help="Primary Gemini model name (default: gemini-3.5-flash).",
+    )
+    parser.add_argument(
+        "-l",
+        "--language",
+        default="auto",
+        help="Spoken language hint (e.g. 'auto', 'Persian with English terms', 'English').",
+    )
+    parser.add_argument(
+        "--instructions",
+        default=None,
+        help="Optional extra instructions or terminology hints appended to the transcription prompt.",
+    )
+    parser.add_argument(
+        "--formats",
+        default="md,json",
+        help="Comma-separated output formats from {md,json,txt,srt} (default: md,json).",
+    )
+    parser.add_argument(
+        "--fallback-models",
+        default=None,
+        help="Comma-separated fallback Gemini models when quota/404 occurs.",
+    )
+    parser.add_argument(
+        "--no-auto-fallback",
+        action="store_true",
+        help="Disable automatic model switching on quota or 404 errors.",
+    )
+    parser.add_argument(
+        "--no-discover-models",
+        action="store_true",
+        help="Do not query the Gemini API for extra fallback models if curated ones exhaust.",
+    )
+    parser.add_argument(
+        "--chunk-minutes",
+        type=float,
+        default=8.0,
+        help="Target chunk duration in minutes (default: 8).",
+    )
+    parser.add_argument(
+        "--concurrency",
+        type=int,
+        default=3,
+        help="Maximum parallel Gemini chunk requests per file (default: 3).",
+    )
+    parser.add_argument(
+        "-f",
+        "--file",
+        dest="file_filter",
+        default=None,
+        help="Optional substring filter to transcribe matching file(s) only.",
+    )
+    parser.add_argument(
+        "--list-models",
+        action="store_true",
+        help="List compatible Gemini models available for your GEMINI_API_KEY and exit.",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Probe durations and print chunk plan without calling Gemini API.",
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Re-transcribe files and ignore cached chunk checkpoints.",
+    )
+    parser.add_argument(
+        "--keep-cache",
+        action="store_true",
+        help="Keep extracted MP3 chunks and checkpoints in .transcription_cache after completion.",
+    )
+    return parser
+
+
+def _print_available_models(console: Console) -> None:
+    api_key = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
+    if not api_key:
+        raise RuntimeError(
+            "GEMINI_API_KEY is not set. Copy .env.example to .env and add your key from "
+            "https://aistudio.google.com/apikey."
+        )
+    client = genai.Client(api_key=api_key)
+    models = list_audio_capable_models(client)
+    table = Table(title="Available Gemini Models for Transcription")
+    table.add_column("Model Name")
+    table.add_column("In Default Fallback Chain", justify="center")
+    curated = set(DEFAULT_FALLBACK_MODELS)
+    for name in models:
+        table.add_row(name, "yes" if name in curated else "-")
+    console.print(table)
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Parse arguments, load .env, and run the transcription pipeline."""
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
+    if hasattr(sys.stderr, "reconfigure"):
+        sys.stderr.reconfigure(encoding="utf-8")
+
+    load_dotenv()
+    args = build_parser().parse_args(argv)
+    console = Console()
+
+    try:
+        if args.list_models:
+            _print_available_models(console)
+            return 0
+
+        fallback_models = (
+            tuple(m.strip() for m in args.fallback_models.split(",") if m.strip())
+            if args.fallback_models
+            else DEFAULT_FALLBACK_MODELS
+        )
+        formats = tuple(fmt.strip().lower() for fmt in args.formats.split(",") if fmt.strip())
+        config = PipelineConfig(
+            voices_dir=args.voices_dir,
+            output_dir=args.output_dir,
+            model=args.model,
+            fallback_models=fallback_models,
+            auto_model_fallback=not args.no_auto_fallback,
+            discover_models=not args.no_discover_models,
+            language=args.language,
+            extra_instructions=args.instructions,
+            formats=formats,
+            chunk_minutes=args.chunk_minutes,
+            concurrency=args.concurrency,
+            file_filter=args.file_filter,
+            dry_run=args.dry_run,
+            force=args.force,
+            keep_cache=args.keep_cache,
+        )
+        run_pipeline(config=config, console=console)
+    except Exception as exc:
+        console.print(f"[red]Error:[/red] {exc}")
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

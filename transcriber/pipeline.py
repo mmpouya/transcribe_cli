@@ -1,0 +1,513 @@
+"""Resumable batch transcription pipeline orchestration."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import shutil
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+from typing import Protocol
+
+from rich.console import Console
+from rich.progress import BarColumn, MofNCompleteColumn, Progress, SpinnerColumn, TextColumn, TimeElapsedColumn
+from rich.table import Table
+
+from transcriber.audio import (
+    ChunkSpec,
+    detect_silences,
+    ensure_ffmpeg_installed,
+    extract_chunk,
+    plan_chunks,
+    probe_duration,
+)
+from transcriber.config import SUPPORTED_EXTENSIONS, SUPPORTED_FORMATS, PipelineConfig
+from transcriber.formatter import (
+    TranscriptSummary,
+    format_timestamp,
+    merge_chunk_results,
+    parse_timestamp_seconds,
+    write_index_markdown,
+    write_json_transcript,
+    write_markdown_transcript,
+    write_srt_transcript,
+    write_text_transcript,
+)
+from transcriber.gemini_client import ChunkTranscript, GeminiTranscriber, TranscriptSegment
+
+
+class ChunkTranscriber(Protocol):
+    """Protocol for transcribing one audio chunk (allows testing with mocks)."""
+
+    model: str
+
+    def transcribe_chunk(self, audio_path: Path) -> ChunkTranscript: ...
+
+
+def discover_media_files(voices_dir: Path, file_filter: str | None = None) -> list[Path]:
+    """Return sorted media files under voices_dir, optionally filtered by substring."""
+    if not voices_dir.exists():
+        raise FileNotFoundError(
+            f"Input directory does not exist: {voices_dir}. "
+            "Pass --input <dir> or place audio/video files in ./voices."
+        )
+
+    files = [
+        p
+        for p in voices_dir.rglob("*")
+        if p.is_file() and p.suffix.lower() in SUPPORTED_EXTENSIONS
+    ]
+    files.sort(key=lambda p: p.relative_to(voices_dir).as_posix())
+
+    if file_filter:
+        needle = file_filter.replace("\\", "/").lower()
+        files = [
+            p for p in files if needle in p.relative_to(voices_dir).as_posix().lower()
+        ]
+    return files
+
+
+def _validate_formats(formats: tuple[str, ...]) -> tuple[str, ...]:
+    normalized = tuple(dict.fromkeys(fmt.strip().lower() for fmt in formats if fmt.strip()))
+    if not normalized:
+        raise ValueError("At least one output format must be specified (e.g. md,json).")
+    invalid = [fmt for fmt in normalized if fmt not in SUPPORTED_FORMATS]
+    if invalid:
+        raise ValueError(
+            f"Unsupported format(s): {', '.join(invalid)}. "
+            f"Choose from: {', '.join(sorted(SUPPORTED_FORMATS))}."
+        )
+    return normalized
+
+
+def _file_cache_dir(cache_dir: Path, rel_path: Path) -> Path:
+    digest = hashlib.sha1(rel_path.as_posix().encode("utf-8")).hexdigest()[:12]
+    return cache_dir / digest
+
+
+def _load_cached_chunk(
+    checkpoint_path: Path,
+    spec: ChunkSpec,
+    model: str,
+    allow_any_model: bool = True,
+) -> tuple[ChunkTranscript, str] | None:
+    if not checkpoint_path.exists():
+        return None
+    try:
+        raw = json.loads(checkpoint_path.read_text(encoding="utf-8"))
+        cached_model = str(raw.get("model") or "")
+        if (
+            (allow_any_model or cached_model == model)
+            and raw.get("start_sec") == spec.start_sec
+            and raw.get("end_sec") == spec.end_sec
+        ):
+            return ChunkTranscript.model_validate(raw["transcript"]), cached_model or model
+    except Exception:
+        return None
+    return None
+
+
+def _save_cached_chunk(
+    checkpoint_path: Path,
+    spec: ChunkSpec,
+    model: str,
+    transcript: ChunkTranscript,
+) -> None:
+    checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "model": model,
+        "start_sec": spec.start_sec,
+        "end_sec": spec.end_sec,
+        "overlap_with_prev": spec.overlap_with_prev,
+        "transcript": transcript.model_dump(),
+    }
+    tmp = checkpoint_path.with_suffix(".tmp.json")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(checkpoint_path)
+
+
+def _format_paths(output_dir: Path, rel_path: Path, formats: tuple[str, ...]) -> dict[str, Path]:
+    base = output_dir / rel_path
+    return {fmt: base.with_suffix(f".{fmt}") for fmt in formats}
+
+
+def _read_existing_summary(
+    src_path: Path,
+    rel_path: Path,
+    out_paths: dict[str, Path],
+    output_dir: Path,
+) -> TranscriptSummary | None:
+    if not all(p.exists() and p.stat().st_size > 0 for p in out_paths.values()):
+        return None
+
+    duration_seconds = 0.0
+    segment_count = 0
+    json_path = out_paths.get("json")
+    if json_path and json_path.exists():
+        try:
+            data = json.loads(json_path.read_text(encoding="utf-8"))
+            duration_seconds = float(data["duration_seconds"])
+            segment_count = int(data["segment_count"])
+        except Exception:
+            return None
+    else:
+        duration_seconds = probe_duration(src_path)
+
+    return TranscriptSummary(
+        source_rel_path=rel_path.as_posix(),
+        duration_seconds=duration_seconds,
+        segment_count=segment_count,
+        json_rel_path=out_paths["json"].relative_to(output_dir).as_posix() if "json" in out_paths else None,
+        md_rel_path=out_paths["md"].relative_to(output_dir).as_posix() if "md" in out_paths else None,
+        txt_rel_path=out_paths["txt"].relative_to(output_dir).as_posix() if "txt" in out_paths else None,
+        srt_rel_path=out_paths["srt"].relative_to(output_dir).as_posix() if "srt" in out_paths else None,
+    )
+
+
+def _max_segment_end(transcript: ChunkTranscript, max_seconds: float) -> float:
+    latest = 0.0
+    for seg in transcript.segments:
+        try:
+            end_val = parse_timestamp_seconds(seg.end_time, max_seconds=max_seconds)
+        except ValueError:
+            continue
+        if end_val > latest:
+            latest = end_val
+    return latest
+
+
+def _call_transcriber(
+    transcriber: ChunkTranscriber,
+    audio_path: Path,
+) -> tuple[ChunkTranscript, str]:
+    fn = getattr(transcriber, "transcribe_chunk_with_model", None)
+    if callable(fn):
+        return fn(audio_path)
+    return transcriber.transcribe_chunk(audio_path), transcriber.model
+
+
+def _fill_chunk_tail(
+    source_path: Path,
+    spec: ChunkSpec,
+    file_cache: Path,
+    config: PipelineConfig,
+    transcriber: ChunkTranscriber,
+    transcript: ChunkTranscript,
+    tail_threshold_sec: float = 45.0,
+) -> ChunkTranscript:
+    """If a chunk ended well before its duration, transcribe the remaining tail slice."""
+    chunk_dur = spec.duration_sec
+    if chunk_dur <= 90.0 or not transcript.segments:
+        return transcript
+
+    last_end = _max_segment_end(transcript, max_seconds=chunk_dur)
+    if chunk_dur - last_end <= tail_threshold_sec:
+        return transcript
+
+    tail_overlap = 5.0
+    rel_tail_start = max(0.0, last_end - tail_overlap)
+    tail_spec = ChunkSpec(
+        index=spec.index,
+        start_sec=round(spec.start_sec + rel_tail_start, 3),
+        end_sec=spec.end_sec,
+        overlap_with_prev=0.0,
+    )
+    if tail_spec.duration_sec <= 10.0:
+        return transcript
+
+    tail_audio = file_cache / (
+        f"chunk_{spec.index:04d}_{int(round(spec.start_sec))}_{int(round(spec.end_sec))}_tail.mp3"
+    )
+    extract_chunk(
+        source=source_path,
+        spec=tail_spec,
+        out_path=tail_audio,
+        sample_rate=config.sample_rate,
+        bitrate=config.audio_bitrate,
+    )
+    tail_transcript, _ = _call_transcriber(transcriber, tail_audio)
+    if not tail_transcript.segments:
+        return transcript
+
+    combined: list[TranscriptSegment] = list(transcript.segments)
+    for seg in tail_transcript.segments:
+        text = seg.text.strip()
+        if not text:
+            continue
+        try:
+            rel_s = parse_timestamp_seconds(seg.start_time, max_seconds=tail_spec.duration_sec)
+            rel_e = parse_timestamp_seconds(seg.end_time, max_seconds=tail_spec.duration_sec)
+        except ValueError:
+            continue
+        if rel_e < rel_s:
+            rel_e = rel_s
+        chunk_s = rel_tail_start + rel_s
+        chunk_e = rel_tail_start + rel_e
+        if (chunk_s + chunk_e) * 0.5 <= last_end:
+            continue
+        combined.append(
+            TranscriptSegment(
+                start_time=format_timestamp(chunk_s),
+                end_time=format_timestamp(chunk_e),
+                speaker=seg.speaker,
+                text=text,
+            )
+        )
+    return ChunkTranscript(segments=combined)
+
+
+def _process_chunk(
+    source_path: Path,
+    spec: ChunkSpec,
+    file_cache: Path,
+    config: PipelineConfig,
+    transcriber: ChunkTranscriber,
+) -> tuple[ChunkSpec, ChunkTranscript, str]:
+    stem = f"chunk_{spec.index:04d}_{int(round(spec.start_sec))}_{int(round(spec.end_sec))}"
+    checkpoint_path = file_cache / f"{stem}.json"
+    if not config.force:
+        cached = _load_cached_chunk(
+            checkpoint_path,
+            spec,
+            transcriber.model,
+            allow_any_model=config.auto_model_fallback,
+        )
+        if cached is not None:
+            return spec, cached[0], cached[1]
+
+    chunk_audio = file_cache / f"{stem}.mp3"
+    extract_chunk(
+        source=source_path,
+        spec=spec,
+        out_path=chunk_audio,
+        sample_rate=config.sample_rate,
+        bitrate=config.audio_bitrate,
+    )
+    transcript, used_model = _call_transcriber(transcriber, chunk_audio)
+    transcript = _fill_chunk_tail(
+        source_path=source_path,
+        spec=spec,
+        file_cache=file_cache,
+        config=config,
+        transcriber=transcriber,
+        transcript=transcript,
+    )
+    _save_cached_chunk(checkpoint_path, spec, used_model, transcript)
+    return spec, transcript, used_model
+
+
+def run_pipeline(
+    config: PipelineConfig,
+    transcriber: ChunkTranscriber | None = None,
+    console: Console | None = None,
+) -> list[TranscriptSummary]:
+    """Discover all media files in voices_dir and transcribe or dry-run them."""
+    con = console or Console()
+    formats = _validate_formats(config.formats)
+    if transcriber is None:
+        ensure_ffmpeg_installed()
+
+    files = discover_media_files(config.voices_dir, config.file_filter)
+    if not files:
+        con.print(f"[yellow]No matching media files found in {config.voices_dir}.[/yellow]")
+        return []
+
+    if config.dry_run:
+        return _run_dry_plan(files, config, con)
+
+    client = transcriber or GeminiTranscriber(
+        model=config.model,
+        fallback_models=config.fallback_models,
+        auto_model_fallback=config.auto_model_fallback,
+        discover_models=config.discover_models,
+        language=config.language,
+        extra_instructions=config.extra_instructions,
+        max_retries=config.max_retries,
+        on_model_switch=lambda old_m, new_m, reason: con.print(
+            f"[yellow]Switching model:[/yellow] {old_m} -> {new_m} ({reason})"
+        ),
+    )
+    summaries: list[TranscriptSummary] = []
+
+    for file_idx, src_path in enumerate(files, start=1):
+        rel_path = src_path.relative_to(config.voices_dir)
+        out_paths = _format_paths(config.output_dir, rel_path, formats)
+
+        if not config.force:
+            existing = _read_existing_summary(src_path, rel_path, out_paths, config.output_dir)
+            if existing is not None:
+                con.print(
+                    f"[cyan][{file_idx}/{len(files)}] Skipping existing:[/cyan] {rel_path.as_posix()}"
+                )
+                summaries.append(existing)
+                continue
+
+        con.print(
+            f"[bold][{file_idx}/{len(files)}] Planning chunks:[/bold] {rel_path.as_posix()}"
+        )
+        duration = probe_duration(src_path)
+        silences = detect_silences(
+            src_path,
+            noise_db=config.silence_noise_db,
+            min_duration=config.silence_min_duration_sec,
+        )
+        specs = plan_chunks(
+            duration=duration,
+            silences=silences,
+            target_sec=config.target_chunk_sec,
+            window_sec=config.silence_window_sec,
+            overlap_sec=config.overlap_sec,
+        )
+
+        file_cache = _file_cache_dir(config.cache_dir, rel_path)
+        chunk_results: list[tuple[ChunkSpec, ChunkTranscript]] = []
+        used_models: list[str] = []
+
+        with Progress(
+            SpinnerColumn(),
+            TextColumn("[progress.description]{task.description}"),
+            BarColumn(),
+            MofNCompleteColumn(),
+            TimeElapsedColumn(),
+            console=con,
+        ) as progress:
+            task_id = progress.add_task(
+                f"Transcribing {rel_path.name}",
+                total=len(specs),
+            )
+            workers = max(1, min(config.concurrency, len(specs)))
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futures = {
+                    pool.submit(
+                        _process_chunk,
+                        src_path,
+                        spec,
+                        file_cache,
+                        config,
+                        client,
+                    ): spec
+                    for spec in specs
+                }
+                for fut in as_completed(futures):
+                    spec, transcript, used_model = fut.result()
+                    chunk_results.append((spec, transcript))
+                    if used_model not in used_models:
+                        used_models.append(used_model)
+                    progress.advance(task_id)
+
+        model_label = ", ".join(used_models) if used_models else client.model
+        merged = merge_chunk_results(chunk_results)
+
+        if "json" in out_paths:
+            write_json_transcript(
+                out_path=out_paths["json"],
+                source_rel_path=rel_path.as_posix(),
+                duration_seconds=duration,
+                model=model_label,
+                segments=merged,
+                language=config.language,
+            )
+        if "md" in out_paths:
+            write_markdown_transcript(
+                out_path=out_paths["md"],
+                source_rel_path=rel_path.as_posix(),
+                duration_seconds=duration,
+                model=model_label,
+                segments=merged,
+                language=config.language,
+            )
+        if "txt" in out_paths:
+            write_text_transcript(out_path=out_paths["txt"], segments=merged)
+        if "srt" in out_paths:
+            write_srt_transcript(out_path=out_paths["srt"], segments=merged)
+
+        if not config.keep_cache and file_cache.exists():
+            shutil.rmtree(file_cache, ignore_errors=True)
+
+        summaries.append(
+            TranscriptSummary(
+                source_rel_path=rel_path.as_posix(),
+                duration_seconds=duration,
+                segment_count=len(merged),
+                json_rel_path=out_paths["json"].relative_to(config.output_dir).as_posix()
+                if "json" in out_paths
+                else None,
+                md_rel_path=out_paths["md"].relative_to(config.output_dir).as_posix()
+                if "md" in out_paths
+                else None,
+                txt_rel_path=out_paths["txt"].relative_to(config.output_dir).as_posix()
+                if "txt" in out_paths
+                else None,
+                srt_rel_path=out_paths["srt"].relative_to(config.output_dir).as_posix()
+                if "srt" in out_paths
+                else None,
+            )
+        )
+        written_list = ", ".join(p.as_posix() for p in out_paths.values())
+        con.print(f"[green]Completed:[/green] {written_list} ({len(merged)} segments)")
+
+    if config.file_filter is None:
+        write_index_markdown(config.output_dir / "index.md", summaries, model=client.model)
+    return summaries
+
+
+def _run_dry_plan(
+    files: list[Path],
+    config: PipelineConfig,
+    console: Console,
+) -> list[TranscriptSummary]:
+    table = Table(title="Dry-Run Transcription Plan")
+    table.add_column("File", overflow="fold")
+    table.add_column("Duration", justify="right")
+    table.add_column("Chunks", justify="right")
+    table.add_column("Overlap Cuts", justify="right")
+    table.add_column("Est. Audio Tokens", justify="right")
+
+    total_duration = 0.0
+    total_chunks = 0
+    summaries: list[TranscriptSummary] = []
+
+    for src_path in files:
+        rel_path = src_path.relative_to(config.voices_dir)
+        duration = probe_duration(src_path)
+        silences = detect_silences(
+            src_path,
+            noise_db=config.silence_noise_db,
+            min_duration=config.silence_min_duration_sec,
+        )
+        specs = plan_chunks(
+            duration=duration,
+            silences=silences,
+            target_sec=config.target_chunk_sec,
+            window_sec=config.silence_window_sec,
+            overlap_sec=config.overlap_sec,
+        )
+        overlap_cuts = sum(1 for s in specs if s.overlap_with_prev > 0)
+        est_tokens = int(duration * 25)
+        total_duration += duration
+        total_chunks += len(specs)
+
+        table.add_row(
+            rel_path.as_posix(),
+            format_timestamp(duration),
+            str(len(specs)),
+            str(overlap_cuts),
+            f"{est_tokens:,}",
+        )
+        summaries.append(
+            TranscriptSummary(
+                source_rel_path=rel_path.as_posix(),
+                duration_seconds=duration,
+                segment_count=len(specs),
+                json_rel_path=rel_path.with_suffix(".json").as_posix(),
+                md_rel_path=rel_path.with_suffix(".md").as_posix(),
+            )
+        )
+
+    console.print(table)
+    console.print(
+        f"[bold]Total:[/bold] {len(files)} files, "
+        f"{format_timestamp(total_duration)} ({total_duration / 60.0:.1f} min), "
+        f"{total_chunks} chunks, ~{int(total_duration * 25):,} input audio tokens."
+    )
+    return summaries

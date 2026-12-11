@@ -1,0 +1,25 @@
+[project]
+name = "gemini-transcribe"
+version = "0.1.0"
+description = "Resumable batch audio/video transcription CLI powered by FFmpeg and the Gemini API"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.12"
+dependencies = [
+    "google-genai>=1.0.0",
+    "pydantic>=2.0.0",
+    "python-dotenv>=1.0.0",
+    "rich>=13.0.0",
+]
+
+[project.scripts]
+gemini-transcribe = "main:main"
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

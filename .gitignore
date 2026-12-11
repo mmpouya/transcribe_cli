@@ -1,0 +1,19 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv
+
+# Secrets, local media, transcripts, and caches
+.env
+.pytest_cache/
+.transcription_cache/
+voices/
+transcripts/
+plan.md
+walkthrough.md

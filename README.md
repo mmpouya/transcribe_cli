@@ -1,0 +1,139 @@
+# gemini-transcribe
+
+A resumable CLI for transcribing long audio and video recordings using FFmpeg and Google's Gemini API.
+
+Built to handle real-world multi-hour recordings (lectures, meetings, interviews, `.mp4` videos, `.wav`, `.m4a`, etc.) without timing out, hitting the 2 GB file upload limit, or losing progress halfway through a batch.
+
+## Why this exists
+
+Sending a 2-hour recording or an 8 GB `.mp4` straight to an LLM usually runs into three problems:
+
+1. **File size and timeout limits** — large videos waste bandwidth and fail uploads.
+2. **Tail truncation and timestamp drift** — models often lose timestamp accuracy or stop early near the end of long single-shot audio.
+3. **Free-tier rate limits** — hitting a daily per-model quota (`429`) mid-file normally wastes everything processed so far.
+
+This tool fixes all three:
+
+- **Audio extraction & silence-aware chunking**: Uses `ffmpeg` to extract 16 kHz mono MP3 audio and split recordings into ~8-minute chunks at natural pauses (falling back to a short overlap if no pause is found).
+- **Automatic tail recovery**: If a model stops early before the end of a chunk, the missing tail is automatically extracted, transcribed, and stitched back in.
+- **Checkpoint caching**: Every finished chunk is saved under `.transcription_cache/`. Interrupted runs pick up right where they left off.
+- **Automatic model fallback**: When a model hits a daily/free-tier quota (`429`) or returns `404`, it automatically switches to the next available Gemini model and keeps going without re-uploading completed chunks.
+- **Multiple output formats**: Generates Markdown (`.md`), structured JSON (`.json`), plain text (`.txt`), and SubRip subtitles (`.srt`), plus an `index.md` summary.
+
+---
+
+## Prerequisites
+
+- **Python 3.12+**
+- **[uv](https://docs.astral.sh/uv/)** (recommended) or `pip`
+- **FFmpeg & FFprobe** installed and available on `PATH`:
+  - Windows: `winget install Gyan.FFmpeg`
+  - macOS: `brew install ffmpeg`
+  - Ubuntu/Debian: `sudo apt install ffmpeg`
+- A **Gemini API key** from [Google AI Studio](https://aistudio.google.com/apikey)
+
+---
+
+## Quick Start
+
+1. **Clone and install dependencies**
+   ```bash
+   git clone <your-repo-url>
+   cd transcription_project
+   uv sync
+   ```
+
+2. **Configure your API key**
+   ```bash
+   cp .env.example .env
+   ```
+   Open `.env` and paste your key:
+   ```dotenv
+   GEMINI_API_KEY=your_gemini_api_key_here
+   ```
+
+3. **Add your audio/video files**
+
+   Drop files into `./voices` (subfolders are preserved in `./transcripts`). Supported extensions: `.mp4`, `.m4a`, `.wav`, `.mp3`, `.ogg`, `.flac`, `.webm`.
+
+4. **Preview the chunk plan (no API calls)**
+   ```bash
+   uv run python main.py --dry-run
+   ```
+
+5. **Run transcription**
+   ```bash
+   uv run python main.py
+   ```
+
+---
+
+## Common Usage Examples
+
+```bash
+# Transcribe a single matching file first
+uv run python main.py -f "lecture-01"
+
+# Specify language and extra domain hints
+uv run python main.py -l "Persian with English technical terms" --instructions "Speakers are discussing FastAPI and Docker."
+
+# Export all supported formats (Markdown, JSON, plain text, SRT subtitles)
+uv run python main.py --formats md,json,txt,srt
+
+# Use custom input/output directories
+uv run python main.py -i ./recordings -o ./out
+
+# List Gemini models available to your API key
+uv run python main.py --list-models
+
+# Stick strictly to one model without automatic fallback
+uv run python main.py -m gemini-3.5-flash --no-auto-fallback
+```
+
+---
+
+## CLI Options
+
+| Flag | Default | Description |
+|---|---|---|
+| `-i`, `--input` | `voices` | Input directory containing media files (`--voices-dir` also accepted) |
+| `-o`, `--output` | `transcripts` | Output directory mirroring input folders (`--output-dir` also accepted) |
+| `-m`, `--model` | `gemini-3.5-flash` | Primary Gemini model |
+| `-l`, `--language` | `auto` | Spoken language hint (`auto` detects language automatically) |
+| `--instructions` | `None` | Extra prompt notes (speaker names, glossary, formatting hints) |
+| `--formats` | `md,json` | Comma-separated outputs from `md,json,txt,srt` |
+| `--fallback-models` | Curated list | Custom comma-separated fallback model chain |
+| `--no-auto-fallback` | `false` | Disable automatic model switching on `429`/`404` |
+| `--no-discover-models` | `false` | Skip querying the API for extra models if curated ones exhaust |
+| `--chunk-minutes` | `8.0` | Target chunk length in minutes |
+| `--concurrency` | `3` | Max parallel chunk requests per file |
+| `-f`, `--file` | `None` | Substring filter on relative file paths |
+| `--list-models` | `false` | Show compatible Gemini models for your key and exit |
+| `--dry-run` | `false` | Probe durations and print the chunk plan without calling Gemini |
+| `--force` | `false` | Ignore cached checkpoints and existing outputs |
+| `--keep-cache` | `false` | Keep extracted MP3 chunks in `.transcription_cache/` after completion |
+
+---
+
+## Output Formats
+
+- **Markdown (`.md`)**: Session metadata plus timestamped lines (`**[HH:MM:SS - HH:MM:SS]** *(Speaker)*: ...`).
+- **JSON (`.json`)**: Full metadata, `segments` array (`id`, `start_seconds`, `end_seconds`, `start_timestamp`, `end_timestamp`, `speaker`, `text`), and `full_text`.
+- **Plain text (`.txt`)**: Clean readable text without timestamps.
+- **Subtitles (`.srt`)**: Standard SubRip timestamps (`HH:MM:SS,mmm --> HH:MM:SS,mmm`) ready for video players.
+- **`index.md`**: Top-level summary table linking all transcribed files in the output directory.
+
+---
+
+## Development
+
+Run the test suite:
+```bash
+uv run pytest -v
+```
+
+---
+
+## License
+
+Released under the [MIT License](LICENSE).
