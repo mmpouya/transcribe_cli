@@ -18,7 +18,7 @@ This tool fixes all three:
 - **Automatic tail recovery**: If a model stops early before the end of a chunk, the missing tail is automatically extracted, transcribed, and stitched back in.
 - **Checkpoint caching**: Every finished chunk is saved under `.transcription_cache/`. Interrupted runs pick up right where they left off.
 - **Automatic model fallback**: When a model hits a daily/free-tier quota (`429`) or returns `404`, it automatically switches to the next available Gemini model and keeps going without re-uploading completed chunks.
-- **Multiple output formats**: Generates Markdown (`.md`), structured JSON (`.json`), plain text (`.txt`), and SubRip subtitles (`.srt`), plus an `index.md` summary.
+- **Multiple output formats**: Generates Markdown (`.md`), structured JSON (`.json`), plain text (`.txt`), SubRip subtitles (`.srt`), and Word documents (`.docx`) with RTL support, plus an `index.md` summary.
 
 ---
 
@@ -77,8 +77,11 @@ uv run python main.py -f "lecture-01"
 # Specify language and extra domain hints
 uv run python main.py -l "Persian with English technical terms" --instructions "Speakers are discussing FastAPI and Docker."
 
-# Export all supported formats (Markdown, JSON, plain text, SRT subtitles)
-uv run python main.py --formats md,json,txt,srt
+# Export all supported formats (Markdown, JSON, plain text, SRT subtitles, Word DOCX)
+uv run python main.py --formats md,json,txt,srt,docx
+
+# Or add Word (.docx) output alongside the default formats (also exported from existing JSON without re-transcribing)
+uv run python main.py --docx
 
 # Use custom input/output directories
 uv run python main.py -i ./recordings -o ./out
@@ -101,7 +104,8 @@ uv run python main.py -m gemini-3.5-flash --no-auto-fallback
 | `-m`, `--model` | `gemini-3.5-flash` | Primary Gemini model |
 | `-l`, `--language` | `auto` | Spoken language hint (`auto` detects language automatically) |
 | `--instructions` | `None` | Extra prompt notes (speaker names, glossary, formatting hints) |
-| `--formats` | `md,json` | Comma-separated outputs from `md,json,txt,srt` |
+| `--formats` | `md,json` | Comma-separated outputs from `md,json,txt,srt,docx` (when omitted interactively, prompts whether to also export `.docx`) |
+| `--docx` | `false` | Also generate Word (`.docx`) transcript output |
 | `--fallback-models` | Curated list | Custom comma-separated fallback model chain |
 | `--no-auto-fallback` | `false` | Disable automatic model switching on `429`/`404` |
 | `--no-discover-models` | `false` | Skip querying the API for extra models if curated ones exhaust |
@@ -121,6 +125,7 @@ uv run python main.py -m gemini-3.5-flash --no-auto-fallback
 - **JSON (`.json`)**: Full metadata, `segments` array (`id`, `start_seconds`, `end_seconds`, `start_timestamp`, `end_timestamp`, `speaker`, `text`), and `full_text`.
 - **Plain text (`.txt`)**: Clean readable text without timestamps.
 - **Subtitles (`.srt`)**: Standard SubRip timestamps (`HH:MM:SS,mmm --> HH:MM:SS,mmm`) ready for video players.
+- **Word Document (`.docx`)**: Formatted Microsoft Word transcript with metadata header, timestamps, speaker labels, and automatic RTL paragraph direction for Persian/Arabic text. If `.json` already exists, `.docx` is generated directly without re-calling Gemini.
 - **`index.md`**: Top-level summary table linking all transcribed files in the output directory.
 
 ---

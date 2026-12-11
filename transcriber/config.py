@@ -7,7 +7,7 @@ SUPPORTED_EXTENSIONS: frozenset[str] = frozenset(
     {".mp4", ".m4a", ".wav", ".mp3", ".ogg", ".flac", ".webm"}
 )
 
-SUPPORTED_FORMATS: frozenset[str] = frozenset({"md", "json", "txt", "srt"})
+SUPPORTED_FORMATS: frozenset[str] = frozenset({"md", "json", "txt", "srt", "docx"})
 
 DEFAULT_FALLBACK_MODELS: tuple[str, ...] = (
     "gemini-3.5-flash",

@@ -307,3 +307,93 @@ def test_dynamic_prompt_and_model_discovery(tmp_path: Path) -> None:
     )
     _, used = t.transcribe_chunk_with_model(audio_file)
     assert used == "gemini-9-experimental"
+
+
+def test_pipeline_exports_docx_from_existing_json_without_gemini(tmp_path: Path, monkeypatch) -> None:
+    from docx import Document
+
+    voices_dir = tmp_path / "voices"
+    (voices_dir / "جلسه 8").mkdir(parents=True)
+    (voices_dir / "جلسه 8" / "صدا.m4a").write_bytes(b"dummy")
+
+    out_dir = tmp_path / "transcripts"
+    (out_dir / "جلسه 8").mkdir(parents=True)
+    json_path = out_dir / "جلسه 8" / "صدا.json"
+    json_path.write_text(
+        json.dumps(
+            {
+                "source_file": "جلسه 8/صدا.m4a",
+                "duration_seconds": 125.0,
+                "duration_formatted": "00:02:05",
+                "language": "Persian",
+                "model": "gemini-3.5-flash",
+                "segment_count": 1,
+                "segments": [
+                    {
+                        "id": 1,
+                        "start_seconds": 0.0,
+                        "end_seconds": 15.0,
+                        "start_timestamp": "00:00:00",
+                        "end_timestamp": "00:00:15",
+                        "speaker": "Speaker 1",
+                        "text": "خروجی از فایل جیسون قبلی ساخته شد.",
+                    }
+                ],
+                "full_text": "خروجی از فایل جیسون قبلی ساخته شد.",
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(
+        pipeline,
+        "ensure_ffmpeg_installed",
+        lambda: (_ for _ in ()).throw(AssertionError("ffmpeg should not be required")),
+    )
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+
+    cfg = PipelineConfig(
+        voices_dir=voices_dir,
+        output_dir=out_dir,
+        formats=("md", "json", "docx"),
+    )
+    summaries = pipeline.run_pipeline(cfg, transcriber=None, console=Console(quiet=True))
+
+    assert len(summaries) == 1
+    assert summaries[0].docx_rel_path == "جلسه 8/صدا.docx"
+    docx_path = out_dir / "جلسه 8" / "صدا.docx"
+    assert docx_path.exists()
+    doc = Document(docx_path)
+    assert "خروجی از فایل جیسون قبلی ساخته شد." in "\n".join(p.text for p in doc.paragraphs)
+    assert "[DOCX](جلسه 8/صدا.docx)" in (out_dir / "index.md").read_text(encoding="utf-8")
+
+
+def test_cli_resolve_formats_prompt_and_flags(monkeypatch) -> None:
+    import main as cli_main
+
+    parser = cli_main.build_parser()
+    console = Console(quiet=True)
+
+    # --docx flag avoids interactive prompt and appends docx
+    assert cli_main._resolve_formats(parser.parse_args(["--docx"]), console) == ("md", "json", "docx")
+    # Explicit --formats skips prompt
+    assert cli_main._resolve_formats(parser.parse_args(["--formats", "txt,docx"]), console) == ("txt", "docx")
+
+    # Interactive TTY prompts user when neither --formats nor --docx is passed
+    monkeypatch.setattr(cli_main.sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(cli_main.Confirm, "ask", lambda *a, **kw: True)
+    assert cli_main._resolve_formats(parser.parse_args([]), console) == ("md", "json", "docx")
+
+    monkeypatch.setattr(cli_main.Confirm, "ask", lambda *a, **kw: False)
+    assert cli_main._resolve_formats(parser.parse_args([]), console) == ("md", "json")
+
+    # Non-TTY defaults cleanly without prompting
+    monkeypatch.setattr(cli_main.sys.stdin, "isatty", lambda: False)
+    monkeypatch.setattr(
+        cli_main.Confirm,
+        "ask",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("should not prompt non-TTY")),
+    )
+    assert cli_main._resolve_formats(parser.parse_args([]), console) == ("md", "json")

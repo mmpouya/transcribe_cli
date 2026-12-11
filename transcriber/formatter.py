@@ -1,11 +1,18 @@
-"""Timestamp offsetting, overlap merging, and JSON/Markdown/TXT/SRT transcript writers."""
+"""Timestamp offsetting, overlap merging, and JSON/Markdown/TXT/SRT/DOCX transcript writers."""
 
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
+
+from docx import Document
+from docx.enum.text import WD_ALIGN_PARAGRAPH
+from docx.oxml import OxmlElement
+from docx.oxml.ns import qn
+from docx.shared import Pt, RGBColor
 
 from transcriber.audio import ChunkSpec
 from transcriber.gemini_client import ChunkTranscript
@@ -25,6 +32,17 @@ class MergedSegment:
 
 
 @dataclass(frozen=True, slots=True)
+class ExistingTranscript:
+    """Parsed payload loaded from an existing JSON transcript file."""
+
+    source_rel_path: str
+    duration_seconds: float
+    model: str
+    language: str
+    segments: list[MergedSegment]
+
+
+@dataclass(frozen=True, slots=True)
 class TranscriptSummary:
     """Metadata summary for one completed file used in index.md."""
 
@@ -35,6 +53,7 @@ class TranscriptSummary:
     md_rel_path: str | None = None
     txt_rel_path: str | None = None
     srt_rel_path: str | None = None
+    docx_rel_path: str | None = None
     extra_links: dict[str, str] = field(default_factory=dict)
 
 
@@ -236,6 +255,135 @@ def write_srt_transcript(
     out_path.write_text("\n\n".join(blocks) + ("\n" if blocks else ""), encoding="utf-8")
 
 
+_RTL_CHAR_RE = re.compile(r"[\u0590-\u05FF\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF\u200F\u061C]")
+
+
+def _contains_rtl(text: str) -> bool:
+    return bool(_RTL_CHAR_RE.search(text))
+
+
+def _set_paragraph_rtl(paragraph) -> None:
+    """Mark a Word paragraph as right-to-left (bidi) and right-aligned."""
+    p_pr = paragraph._p.get_or_add_pPr()
+    if p_pr.find(qn("w:bidi")) is None:
+        p_pr.append(OxmlElement("w:bidi"))
+    paragraph.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+
+
+def write_docx_transcript(
+    out_path: Path,
+    source_rel_path: str,
+    duration_seconds: float,
+    model: str,
+    segments: list[MergedSegment],
+    language: str = "auto",
+) -> None:
+    """Write formatted Microsoft Word (.docx) transcript with RTL support."""
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    doc = Document()
+
+    normal_style = doc.styles["Normal"]
+    normal_style.font.name = "Calibri"
+    normal_style.font.size = Pt(11)
+    r_pr = normal_style.element.get_or_add_rPr()
+    r_fonts = r_pr.find(qn("w:rFonts"))
+    if r_fonts is None:
+        r_fonts = OxmlElement("w:rFonts")
+        r_pr.append(r_fonts)
+    r_fonts.set(qn("w:cs"), "Tahoma")
+
+    title_text = Path(source_rel_path).stem
+    heading = doc.add_heading(title_text, level=1)
+    if _contains_rtl(title_text):
+        _set_paragraph_rtl(heading)
+
+    metadata_rows = [
+        ("Source", source_rel_path),
+        ("Duration", format_timestamp(duration_seconds)),
+        ("Language", language),
+        ("Model", model),
+        ("Segments", str(len(segments))),
+    ]
+    for label, value in metadata_rows:
+        meta_p = doc.add_paragraph()
+        meta_p.paragraph_format.space_before = Pt(0)
+        meta_p.paragraph_format.space_after = Pt(2)
+        key_run = meta_p.add_run(f"{label}: ")
+        key_run.bold = True
+        key_run.font.size = Pt(10)
+        val_run = meta_p.add_run(value)
+        val_run.font.size = Pt(10)
+        val_run.font.color.rgb = RGBColor(0x47, 0x55, 0x69)
+
+    divider = doc.add_paragraph()
+    divider.paragraph_format.space_before = Pt(4)
+    divider.paragraph_format.space_after = Pt(8)
+    div_p_pr = divider._p.get_or_add_pPr()
+    p_bdr = OxmlElement("w:pBdr")
+    bottom = OxmlElement("w:bottom")
+    bottom.set(qn("w:val"), "single")
+    bottom.set(qn("w:sz"), "6")
+    bottom.set(qn("w:space"), "1")
+    bottom.set(qn("w:color"), "CBD5E1")
+    p_bdr.append(bottom)
+    div_p_pr.append(p_bdr)
+
+    for seg in segments:
+        p = doc.add_paragraph()
+        p.paragraph_format.space_before = Pt(0)
+        p.paragraph_format.space_after = Pt(6)
+        if _contains_rtl(seg.text):
+            _set_paragraph_rtl(p)
+
+        ts_run = p.add_run(f"[{seg.start_timestamp} - {seg.end_timestamp}]")
+        ts_run.bold = True
+        ts_run.font.color.rgb = RGBColor(0x1E, 0x29, 0x3B)
+
+        if seg.speaker:
+            sp_run = p.add_run(f" ({seg.speaker})")
+            sp_run.italic = True
+            sp_run.font.color.rgb = RGBColor(0x64, 0x74, 0x8B)
+
+        p.add_run(f": {seg.text}")
+
+    doc.save(out_path)
+
+
+def load_transcript_json(json_path: Path, default_source_rel_path: str) -> ExistingTranscript | None:
+    """Load an existing structured JSON transcript for exporting missing formats."""
+    if not json_path.exists() or json_path.stat().st_size == 0:
+        return None
+    try:
+        data = json.loads(json_path.read_text(encoding="utf-8"))
+        raw_segments = data["segments"]
+        if not isinstance(raw_segments, list):
+            return None
+        segments: list[MergedSegment] = []
+        for idx, item in enumerate(raw_segments, start=1):
+            start_sec = float(item["start_seconds"])
+            end_sec = float(item["end_seconds"])
+            segments.append(
+                MergedSegment(
+                    id=int(item.get("id", idx)),
+                    start_seconds=start_sec,
+                    end_seconds=end_sec,
+                    start_timestamp=str(item.get("start_timestamp") or format_timestamp(start_sec)),
+                    end_timestamp=str(item.get("end_timestamp") or format_timestamp(end_sec)),
+                    speaker=item.get("speaker") or None,
+                    text=str(item["text"]),
+                )
+            )
+        return ExistingTranscript(
+            source_rel_path=str(data.get("source_file") or default_source_rel_path),
+            duration_seconds=float(data["duration_seconds"]),
+            model=str(data.get("model") or "unknown"),
+            language=str(data.get("language") or "auto"),
+            segments=segments,
+        )
+    except Exception:
+        return None
+
+
 def write_index_markdown(
     out_path: Path,
     summaries: list[TranscriptSummary],
@@ -261,6 +409,7 @@ def write_index_markdown(
             ("JSON", item.json_rel_path),
             ("TXT", item.txt_rel_path),
             ("SRT", item.srt_rel_path),
+            ("DOCX", item.docx_rel_path),
         ]
         for label, rel in format_pairs:
             if rel:

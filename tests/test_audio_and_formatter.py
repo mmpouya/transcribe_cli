@@ -7,12 +7,18 @@ from pathlib import Path
 
 import pytest
 
+from docx import Document
+from docx.oxml.ns import qn
+
 from transcriber.audio import ChunkSpec, plan_chunks
 from transcriber.formatter import (
+    TranscriptSummary,
     format_srt_timestamp,
     format_timestamp,
     merge_chunk_results,
     parse_timestamp_seconds,
+    write_docx_transcript,
+    write_index_markdown,
     write_json_transcript,
     write_markdown_transcript,
     write_srt_transcript,
@@ -162,3 +168,72 @@ def test_write_txt_and_srt_outputs(tmp_path: Path) -> None:
     assert format_srt_timestamp(1.25) == "00:00:01,250"
     assert "00:00:01,250 --> 00:00:05,500" in srt
     assert "[Speaker 1] First line." in srt
+
+
+def test_write_docx_transcript_persian_rtl_and_english_ltr(tmp_path: Path) -> None:
+    segments = merge_chunk_results(
+        [
+            (
+                ChunkSpec(index=0, start_sec=0.0, end_sec=120.0, overlap_with_prev=0.0),
+                ChunkTranscript(
+                    segments=[
+                        TranscriptSegment(
+                            start_time="00:00",
+                            end_time="00:12",
+                            speaker="Speaker 1",
+                            text="امروز درباره FastAPI صحبت می‌کنیم.",
+                        ),
+                        TranscriptSegment(
+                            start_time="00:12",
+                            end_time="00:20",
+                            speaker="Speaker 2",
+                            text="English only segment.",
+                        ),
+                    ]
+                ),
+            )
+        ]
+    )
+
+    docx_path = tmp_path / "صوت جلسه 7" / "تست.docx"
+    write_docx_transcript(
+        out_path=docx_path,
+        source_rel_path="صوت جلسه 7/تست.m4a",
+        duration_seconds=120.0,
+        model="gemini-3.5-flash",
+        segments=segments,
+        language="Persian with English terms",
+    )
+
+    assert docx_path.exists()
+    doc = Document(docx_path)
+    all_text = "\n".join(p.text for p in doc.paragraphs)
+    assert "تست" in all_text
+    assert "Source: صوت جلسه 7/تست.m4a" in all_text
+    assert "[00:00:00 - 00:00:12] (Speaker 1): امروز درباره FastAPI صحبت می‌کنیم." in all_text
+    assert "[00:00:12 - 00:00:20] (Speaker 2): English only segment." in all_text
+
+    persian_p = next(p for p in doc.paragraphs if "FastAPI" in p.text)
+    english_p = next(p for p in doc.paragraphs if "English only segment." in p.text)
+    assert persian_p._p.pPr is not None and persian_p._p.pPr.find(qn("w:bidi")) is not None
+    assert english_p._p.pPr is None or english_p._p.pPr.find(qn("w:bidi")) is None
+
+
+def test_write_index_markdown_includes_docx(tmp_path: Path) -> None:
+    index_path = tmp_path / "index.md"
+    write_index_markdown(
+        index_path,
+        [
+            TranscriptSummary(
+                source_rel_path="جلسه 1/صدا.m4a",
+                duration_seconds=65.0,
+                segment_count=2,
+                md_rel_path="جلسه 1/صدا.md",
+                json_rel_path="جلسه 1/صدا.json",
+                docx_rel_path="جلسه 1/صدا.docx",
+            )
+        ],
+        model="gemini-3.5-flash",
+    )
+    content = index_path.read_text(encoding="utf-8")
+    assert "[DOCX](جلسه 1/صدا.docx)" in content

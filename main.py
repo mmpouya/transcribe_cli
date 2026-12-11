@@ -10,6 +10,7 @@ from pathlib import Path
 from dotenv import load_dotenv
 from google import genai
 from rich.console import Console
+from rich.prompt import Confirm
 from rich.table import Table
 
 from transcriber.config import DEFAULT_FALLBACK_MODELS, PipelineConfig
@@ -63,8 +64,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--formats",
-        default="md,json",
-        help="Comma-separated output formats from {md,json,txt,srt} (default: md,json).",
+        default=None,
+        help="Comma-separated output formats from {md,json,txt,srt,docx} (default: md,json).",
+    )
+    parser.add_argument(
+        "--docx",
+        action="store_true",
+        help="Also generate Word (.docx) transcript output.",
     )
     parser.add_argument(
         "--fallback-models",
@@ -141,6 +147,31 @@ def _print_available_models(console: Console) -> None:
     console.print(table)
 
 
+def _resolve_formats(args: argparse.Namespace, console: Console) -> tuple[str, ...]:
+    """Resolve output formats from CLI flags or an interactive docx prompt."""
+    if args.formats is not None:
+        formats = [fmt.strip().lower() for fmt in args.formats.split(",") if fmt.strip()]
+    else:
+        formats = ["md", "json"]
+        if (
+            not args.docx
+            and not args.dry_run
+            and sys.stdin is not None
+            and sys.stdin.isatty()
+        ):
+            if Confirm.ask(
+                "Also export Word (.docx) transcript?",
+                default=False,
+                console=console,
+            ):
+                formats.append("docx")
+
+    if args.docx and "docx" not in formats:
+        formats.append("docx")
+
+    return tuple(dict.fromkeys(formats))
+
+
 def main(argv: list[str] | None = None) -> int:
     """Parse arguments, load .env, and run the transcription pipeline."""
     if hasattr(sys.stdout, "reconfigure"):
@@ -162,7 +193,7 @@ def main(argv: list[str] | None = None) -> int:
             if args.fallback_models
             else DEFAULT_FALLBACK_MODELS
         )
-        formats = tuple(fmt.strip().lower() for fmt in args.formats.split(",") if fmt.strip())
+        formats = _resolve_formats(args, console)
         config = PipelineConfig(
             voices_dir=args.voices_dir,
             output_dir=args.output_dir,

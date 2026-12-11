@@ -23,10 +23,13 @@ from transcriber.audio import (
 )
 from transcriber.config import SUPPORTED_EXTENSIONS, SUPPORTED_FORMATS, PipelineConfig
 from transcriber.formatter import (
+    MergedSegment,
     TranscriptSummary,
     format_timestamp,
+    load_transcript_json,
     merge_chunk_results,
     parse_timestamp_seconds,
+    write_docx_transcript,
     write_index_markdown,
     write_json_transcript,
     write_markdown_transcript,
@@ -131,6 +134,76 @@ def _format_paths(output_dir: Path, rel_path: Path, formats: tuple[str, ...]) ->
     return {fmt: base.with_suffix(f".{fmt}") for fmt in formats}
 
 
+def _build_summary(
+    rel_path: Path,
+    duration_seconds: float,
+    segment_count: int,
+    out_paths: dict[str, Path],
+    output_dir: Path,
+) -> TranscriptSummary:
+    def _rel(fmt: str) -> str | None:
+        return out_paths[fmt].relative_to(output_dir).as_posix() if fmt in out_paths else None
+
+    return TranscriptSummary(
+        source_rel_path=rel_path.as_posix(),
+        duration_seconds=duration_seconds,
+        segment_count=segment_count,
+        json_rel_path=_rel("json"),
+        md_rel_path=_rel("md"),
+        txt_rel_path=_rel("txt"),
+        srt_rel_path=_rel("srt"),
+        docx_rel_path=_rel("docx"),
+    )
+
+
+def _write_transcript_outputs(
+    out_paths: dict[str, Path],
+    source_rel_path: str,
+    duration_seconds: float,
+    model: str,
+    segments: list[MergedSegment],
+    language: str,
+    only_missing: bool = False,
+) -> list[Path]:
+    written: list[Path] = []
+    for fmt, out_path in out_paths.items():
+        if only_missing and out_path.exists() and out_path.stat().st_size > 0:
+            continue
+        if fmt == "json":
+            write_json_transcript(
+                out_path=out_path,
+                source_rel_path=source_rel_path,
+                duration_seconds=duration_seconds,
+                model=model,
+                segments=segments,
+                language=language,
+            )
+        elif fmt == "md":
+            write_markdown_transcript(
+                out_path=out_path,
+                source_rel_path=source_rel_path,
+                duration_seconds=duration_seconds,
+                model=model,
+                segments=segments,
+                language=language,
+            )
+        elif fmt == "txt":
+            write_text_transcript(out_path=out_path, segments=segments)
+        elif fmt == "srt":
+            write_srt_transcript(out_path=out_path, segments=segments)
+        elif fmt == "docx":
+            write_docx_transcript(
+                out_path=out_path,
+                source_rel_path=source_rel_path,
+                duration_seconds=duration_seconds,
+                model=model,
+                segments=segments,
+                language=language,
+            )
+        written.append(out_path)
+    return written
+
+
 def _read_existing_summary(
     src_path: Path,
     rel_path: Path,
@@ -142,8 +215,8 @@ def _read_existing_summary(
 
     duration_seconds = 0.0
     segment_count = 0
-    json_path = out_paths.get("json")
-    if json_path and json_path.exists():
+    json_path = out_paths.get("json") or (output_dir / rel_path).with_suffix(".json")
+    if json_path.exists():
         try:
             data = json.loads(json_path.read_text(encoding="utf-8"))
             duration_seconds = float(data["duration_seconds"])
@@ -153,14 +226,12 @@ def _read_existing_summary(
     else:
         duration_seconds = probe_duration(src_path)
 
-    return TranscriptSummary(
-        source_rel_path=rel_path.as_posix(),
+    return _build_summary(
+        rel_path=rel_path,
         duration_seconds=duration_seconds,
         segment_count=segment_count,
-        json_rel_path=out_paths["json"].relative_to(output_dir).as_posix() if "json" in out_paths else None,
-        md_rel_path=out_paths["md"].relative_to(output_dir).as_posix() if "md" in out_paths else None,
-        txt_rel_path=out_paths["txt"].relative_to(output_dir).as_posix() if "txt" in out_paths else None,
-        srt_rel_path=out_paths["srt"].relative_to(output_dir).as_posix() if "srt" in out_paths else None,
+        out_paths=out_paths,
+        output_dir=output_dir,
     )
 
 
@@ -304,29 +375,43 @@ def run_pipeline(
     """Discover all media files in voices_dir and transcribe or dry-run them."""
     con = console or Console()
     formats = _validate_formats(config.formats)
-    if transcriber is None:
-        ensure_ffmpeg_installed()
 
     files = discover_media_files(config.voices_dir, config.file_filter)
     if not files:
         con.print(f"[yellow]No matching media files found in {config.voices_dir}.[/yellow]")
         return []
 
+    ffmpeg_checked = transcriber is not None
+
+    def _ensure_ffmpeg_once() -> None:
+        nonlocal ffmpeg_checked
+        if not ffmpeg_checked:
+            ensure_ffmpeg_installed()
+            ffmpeg_checked = True
+
     if config.dry_run:
+        _ensure_ffmpeg_once()
         return _run_dry_plan(files, config, con)
 
-    client = transcriber or GeminiTranscriber(
-        model=config.model,
-        fallback_models=config.fallback_models,
-        auto_model_fallback=config.auto_model_fallback,
-        discover_models=config.discover_models,
-        language=config.language,
-        extra_instructions=config.extra_instructions,
-        max_retries=config.max_retries,
-        on_model_switch=lambda old_m, new_m, reason: con.print(
-            f"[yellow]Switching model:[/yellow] {old_m} -> {new_m} ({reason})"
-        ),
-    )
+    client: ChunkTranscriber | None = transcriber
+
+    def _get_client() -> ChunkTranscriber:
+        nonlocal client
+        if client is None:
+            client = GeminiTranscriber(
+                model=config.model,
+                fallback_models=config.fallback_models,
+                auto_model_fallback=config.auto_model_fallback,
+                discover_models=config.discover_models,
+                language=config.language,
+                extra_instructions=config.extra_instructions,
+                max_retries=config.max_retries,
+                on_model_switch=lambda old_m, new_m, reason: con.print(
+                    f"[yellow]Switching model:[/yellow] {old_m} -> {new_m} ({reason})"
+                ),
+            )
+        return client
+
     summaries: list[TranscriptSummary] = []
 
     for file_idx, src_path in enumerate(files, start=1):
@@ -341,6 +426,39 @@ def run_pipeline(
                 )
                 summaries.append(existing)
                 continue
+
+            existing_json_path = (config.output_dir / rel_path).with_suffix(".json")
+            existing_data = load_transcript_json(
+                existing_json_path,
+                default_source_rel_path=rel_path.as_posix(),
+            )
+            if existing_data is not None:
+                written = _write_transcript_outputs(
+                    out_paths=out_paths,
+                    source_rel_path=existing_data.source_rel_path,
+                    duration_seconds=existing_data.duration_seconds,
+                    model=existing_data.model,
+                    segments=existing_data.segments,
+                    language=existing_data.language,
+                    only_missing=True,
+                )
+                summaries.append(
+                    _build_summary(
+                        rel_path=rel_path,
+                        duration_seconds=existing_data.duration_seconds,
+                        segment_count=len(existing_data.segments),
+                        out_paths=out_paths,
+                        output_dir=config.output_dir,
+                    )
+                )
+                written_list = ", ".join(p.as_posix() for p in written)
+                con.print(
+                    f"[cyan][{file_idx}/{len(files)}] Exported from existing JSON:[/cyan] {written_list}"
+                )
+                continue
+
+        _ensure_ffmpeg_once()
+        active_client = _get_client()
 
         con.print(
             f"[bold][{file_idx}/{len(files)}] Planning chunks:[/bold] {rel_path.as_posix()}"
@@ -384,7 +502,7 @@ def run_pipeline(
                         spec,
                         file_cache,
                         config,
-                        client,
+                        active_client,
                     ): spec
                     for spec in specs
                 }
@@ -395,59 +513,36 @@ def run_pipeline(
                         used_models.append(used_model)
                     progress.advance(task_id)
 
-        model_label = ", ".join(used_models) if used_models else client.model
+        model_label = ", ".join(used_models) if used_models else active_client.model
         merged = merge_chunk_results(chunk_results)
 
-        if "json" in out_paths:
-            write_json_transcript(
-                out_path=out_paths["json"],
-                source_rel_path=rel_path.as_posix(),
-                duration_seconds=duration,
-                model=model_label,
-                segments=merged,
-                language=config.language,
-            )
-        if "md" in out_paths:
-            write_markdown_transcript(
-                out_path=out_paths["md"],
-                source_rel_path=rel_path.as_posix(),
-                duration_seconds=duration,
-                model=model_label,
-                segments=merged,
-                language=config.language,
-            )
-        if "txt" in out_paths:
-            write_text_transcript(out_path=out_paths["txt"], segments=merged)
-        if "srt" in out_paths:
-            write_srt_transcript(out_path=out_paths["srt"], segments=merged)
+        _write_transcript_outputs(
+            out_paths=out_paths,
+            source_rel_path=rel_path.as_posix(),
+            duration_seconds=duration,
+            model=model_label,
+            segments=merged,
+            language=config.language,
+        )
 
         if not config.keep_cache and file_cache.exists():
             shutil.rmtree(file_cache, ignore_errors=True)
 
         summaries.append(
-            TranscriptSummary(
-                source_rel_path=rel_path.as_posix(),
+            _build_summary(
+                rel_path=rel_path,
                 duration_seconds=duration,
                 segment_count=len(merged),
-                json_rel_path=out_paths["json"].relative_to(config.output_dir).as_posix()
-                if "json" in out_paths
-                else None,
-                md_rel_path=out_paths["md"].relative_to(config.output_dir).as_posix()
-                if "md" in out_paths
-                else None,
-                txt_rel_path=out_paths["txt"].relative_to(config.output_dir).as_posix()
-                if "txt" in out_paths
-                else None,
-                srt_rel_path=out_paths["srt"].relative_to(config.output_dir).as_posix()
-                if "srt" in out_paths
-                else None,
+                out_paths=out_paths,
+                output_dir=config.output_dir,
             )
         )
         written_list = ", ".join(p.as_posix() for p in out_paths.values())
         con.print(f"[green]Completed:[/green] {written_list} ({len(merged)} segments)")
 
     if config.file_filter is None:
-        write_index_markdown(config.output_dir / "index.md", summaries, model=client.model)
+        index_model = client.model if client is not None else config.model
+        write_index_markdown(config.output_dir / "index.md", summaries, model=index_model)
     return summaries
 
 
