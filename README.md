@@ -15,7 +15,9 @@ Sending a 2-hour recording or an 8 GB `.mp4` straight to an LLM usually runs int
 This tool fixes all three:
 
 - **Audio extraction & silence-aware chunking**: Uses `ffmpeg` to extract 16 kHz mono MP3 audio and split recordings into ~8-minute chunks at natural pauses (falling back to a short overlap if no pause is found).
-- **Automatic tail recovery**: If a model stops early before the end of a chunk, the missing tail is automatically extracted, transcribed, and stitched back in.
+- **Audio enhancement before ASR**: Enhances each extracted chunk via `POST /enhance/` (DeepFilterNet2) at `http://80.191.92.187:8040` before sending it to ASR (use `--no-enhance` to skip).
+- **Dual ASR backends**: Use Google Gemini (default) or the self-hosted Quds ONNX model (`hojreh/Quds-v4-onnx`) via `--asr-backend quds` (no Gemini API key required).
+- **Automatic tail recovery**: If a model stops early before the end of a chunk, the missing tail is automatically extracted, enhanced, transcribed, and stitched back in.
 - **Checkpoint caching**: Every finished chunk is saved under `.transcription_cache/`. Interrupted runs pick up right where they left off.
 - **Automatic model fallback**: When a model hits a daily/free-tier quota (`429`) or returns `404`, it automatically switches to the next available Gemini model and keeps going without re-uploading completed chunks.
 - **Multiple output formats**: Generates Markdown (`.md`), structured JSON (`.json`), plain text (`.txt`), SubRip subtitles (`.srt`), and Word documents (`.docx`) with RTL support, plus an `index.md` summary.
@@ -91,6 +93,12 @@ uv run python main.py --list-models
 
 # Stick strictly to one model without automatic fallback
 uv run python main.py -m gemini-3.5-flash --no-auto-fallback
+
+# Use self-hosted Quds ASR (hojreh/Quds-v4-onnx only) instead of Gemini
+uv run python main.py --asr-backend quds
+
+# Skip audio enhancement before ASR
+uv run python main.py --no-enhance
 ```
 
 ---
@@ -101,7 +109,11 @@ uv run python main.py -m gemini-3.5-flash --no-auto-fallback
 |---|---|---|
 | `-i`, `--input` | `voices` | Input directory containing media files (`--voices-dir` also accepted) |
 | `-o`, `--output` | `transcripts` | Output directory mirroring input folders (`--output-dir` also accepted) |
-| `-m`, `--model` | `gemini-3.5-flash` | Primary Gemini model |
+| `-m`, `--model` | `gemini-3.5-flash` (Gemini) / `hojreh/Quds-v4-onnx` (Quds) | Primary model name (`quds` backend allows `hojreh/Quds-v4-onnx` only) |
+| `--asr-backend` | `gemini` | ASR backend: `gemini` or `quds` (`/api/v1/asr`) |
+| `--api-base-url` | `http://80.191.92.187:8040` | Base URL for `/enhance/` and `/api/v1/asr` |
+| `--no-enhance` | `false` | Skip audio enhancement via `/enhance/` before ASR |
+| `--api-timeout` | `300.0` | HTTP timeout (seconds) for enhancement and Quds ASR requests |
 | `-l`, `--language` | `auto` | Spoken language hint (`auto` detects language automatically) |
 | `--instructions` | `None` | Extra prompt notes (speaker names, glossary, formatting hints) |
 | `--formats` | `md,json` | Comma-separated outputs from `md,json,txt,srt,docx` (when omitted interactively, prompts whether to also export `.docx`) |

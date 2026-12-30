@@ -13,7 +13,12 @@ from rich.console import Console
 from rich.prompt import Confirm
 from rich.table import Table
 
-from transcriber.config import DEFAULT_FALLBACK_MODELS, PipelineConfig
+from transcriber.config import (
+    DEFAULT_API_BASE_URL,
+    DEFAULT_FALLBACK_MODELS,
+    QUDS_MODEL_ID,
+    PipelineConfig,
+)
 from transcriber.gemini_client import list_audio_capable_models
 from transcriber.pipeline import run_pipeline
 
@@ -46,10 +51,38 @@ def build_parser() -> argparse.ArgumentParser:
         help="Output directory for generated transcripts (default: transcripts).",
     )
     parser.add_argument(
+        "--asr-backend",
+        choices=("gemini", "quds"),
+        default="gemini",
+        help=(
+            "ASR backend to use: 'gemini' (Gemini Files API, default) or "
+            f"'quds' (self-hosted /api/v1/asr with {QUDS_MODEL_ID} only)."
+        ),
+    )
+    parser.add_argument(
+        "--api-base-url",
+        default=DEFAULT_API_BASE_URL,
+        help=f"Base URL for audio enhancement and Quds ASR API (default: {DEFAULT_API_BASE_URL}).",
+    )
+    parser.add_argument(
+        "--no-enhance",
+        action="store_true",
+        help="Skip enhancing each audio chunk via /enhance/ before ASR.",
+    )
+    parser.add_argument(
+        "--api-timeout",
+        type=float,
+        default=300.0,
+        help="HTTP timeout in seconds for enhancement and Quds ASR API calls (default: 300).",
+    )
+    parser.add_argument(
         "-m",
         "--model",
-        default="gemini-3.5-flash",
-        help="Primary Gemini model name (default: gemini-3.5-flash).",
+        default=None,
+        help=(
+            "Primary model name (default: gemini-3.5-flash for gemini, "
+            f"{QUDS_MODEL_ID} for quds)."
+        ),
     )
     parser.add_argument(
         "-l",
@@ -188,6 +221,15 @@ def main(argv: list[str] | None = None) -> int:
             _print_available_models(console)
             return 0
 
+        if args.asr_backend == "quds":
+            if args.model is not None and args.model != QUDS_MODEL_ID:
+                raise ValueError(
+                    f"Only model {QUDS_MODEL_ID!r} is allowed when using --asr-backend quds."
+                )
+            resolved_model = QUDS_MODEL_ID
+        else:
+            resolved_model = args.model or "gemini-3.5-flash"
+
         fallback_models = (
             tuple(m.strip() for m in args.fallback_models.split(",") if m.strip())
             if args.fallback_models
@@ -197,7 +239,7 @@ def main(argv: list[str] | None = None) -> int:
         config = PipelineConfig(
             voices_dir=args.voices_dir,
             output_dir=args.output_dir,
-            model=args.model,
+            model=resolved_model,
             fallback_models=fallback_models,
             auto_model_fallback=not args.no_auto_fallback,
             discover_models=not args.no_discover_models,
@@ -210,6 +252,10 @@ def main(argv: list[str] | None = None) -> int:
             dry_run=args.dry_run,
             force=args.force,
             keep_cache=args.keep_cache,
+            asr_backend=args.asr_backend,
+            api_base_url=args.api_base_url,
+            enhance_audio=not args.no_enhance,
+            api_timeout_sec=args.api_timeout,
         )
         run_pipeline(config=config, console=console)
     except Exception as exc:

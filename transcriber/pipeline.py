@@ -13,6 +13,7 @@ from rich.console import Console
 from rich.progress import BarColumn, MofNCompleteColumn, Progress, SpinnerColumn, TextColumn, TimeElapsedColumn
 from rich.table import Table
 
+from transcriber.asr_api_client import AudioEnhancer, QudsTranscriber
 from transcriber.audio import (
     ChunkSpec,
     detect_silences,
@@ -21,7 +22,13 @@ from transcriber.audio import (
     plan_chunks,
     probe_duration,
 )
-from transcriber.config import SUPPORTED_EXTENSIONS, SUPPORTED_FORMATS, PipelineConfig
+from transcriber.config import (
+    QUDS_MODEL_ID,
+    SUPPORTED_ASR_BACKENDS,
+    SUPPORTED_EXTENSIONS,
+    SUPPORTED_FORMATS,
+    PipelineConfig,
+)
 from transcriber.formatter import (
     MergedSegment,
     TranscriptSummary,
@@ -45,6 +52,12 @@ class ChunkTranscriber(Protocol):
     model: str
 
     def transcribe_chunk(self, audio_path: Path) -> ChunkTranscript: ...
+
+
+class ChunkEnhancer(Protocol):
+    """Protocol for enhancing one extracted audio chunk before ASR."""
+
+    def enhance_chunk(self, audio_path: Path, out_path: Path) -> Path: ...
 
 
 def discover_media_files(voices_dir: Path, file_filter: str | None = None) -> list[Path]:
@@ -83,6 +96,16 @@ def _validate_formats(formats: tuple[str, ...]) -> tuple[str, ...]:
     return normalized
 
 
+def _validate_asr_backend(backend: str) -> str:
+    normalized = (backend or "").strip().lower()
+    if normalized not in SUPPORTED_ASR_BACKENDS:
+        raise ValueError(
+            f"Unsupported ASR backend: {backend!r}. "
+            f"Choose from: {', '.join(sorted(SUPPORTED_ASR_BACKENDS))}."
+        )
+    return normalized
+
+
 def _file_cache_dir(cache_dir: Path, rel_path: Path) -> Path:
     digest = hashlib.sha1(rel_path.as_posix().encode("utf-8")).hexdigest()[:12]
     return cache_dir / digest
@@ -93,14 +116,17 @@ def _load_cached_chunk(
     spec: ChunkSpec,
     model: str,
     allow_any_model: bool = True,
+    enhanced: bool = False,
 ) -> tuple[ChunkTranscript, str] | None:
     if not checkpoint_path.exists():
         return None
     try:
         raw = json.loads(checkpoint_path.read_text(encoding="utf-8"))
         cached_model = str(raw.get("model") or "")
+        cached_enhanced = bool(raw.get("enhanced", False))
         if (
             (allow_any_model or cached_model == model)
+            and cached_enhanced == enhanced
             and raw.get("start_sec") == spec.start_sec
             and raw.get("end_sec") == spec.end_sec
         ):
@@ -115,10 +141,12 @@ def _save_cached_chunk(
     spec: ChunkSpec,
     model: str,
     transcript: ChunkTranscript,
+    enhanced: bool = False,
 ) -> None:
     checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         "model": model,
+        "enhanced": enhanced,
         "start_sec": spec.start_sec,
         "end_sec": spec.end_sec,
         "overlap_with_prev": spec.overlap_with_prev,
@@ -264,6 +292,7 @@ def _fill_chunk_tail(
     config: PipelineConfig,
     transcriber: ChunkTranscriber,
     transcript: ChunkTranscript,
+    enhancer: ChunkEnhancer | None = None,
     tail_threshold_sec: float = 45.0,
 ) -> ChunkTranscript:
     """If a chunk ended well before its duration, transcribe the remaining tail slice."""
@@ -272,7 +301,7 @@ def _fill_chunk_tail(
         return transcript
 
     last_end = _max_segment_end(transcript, max_seconds=chunk_dur)
-    if chunk_dur - last_end <= tail_threshold_sec:
+    if last_end <= 0.0 or chunk_dur - last_end <= tail_threshold_sec:
         return transcript
 
     tail_overlap = 5.0
@@ -296,7 +325,14 @@ def _fill_chunk_tail(
         sample_rate=config.sample_rate,
         bitrate=config.audio_bitrate,
     )
-    tail_transcript, _ = _call_transcriber(transcriber, tail_audio)
+    if enhancer is not None:
+        tail_asr_audio = enhancer.enhance_chunk(
+            tail_audio,
+            tail_audio.with_name(f"{tail_audio.stem}_enhanced.mp3"),
+        )
+    else:
+        tail_asr_audio = tail_audio
+    tail_transcript, _ = _call_transcriber(transcriber, tail_asr_audio)
     if not tail_transcript.segments:
         return transcript
 
@@ -333,15 +369,19 @@ def _process_chunk(
     file_cache: Path,
     config: PipelineConfig,
     transcriber: ChunkTranscriber,
+    enhancer: ChunkEnhancer | None = None,
 ) -> tuple[ChunkSpec, ChunkTranscript, str]:
     stem = f"chunk_{spec.index:04d}_{int(round(spec.start_sec))}_{int(round(spec.end_sec))}"
     checkpoint_path = file_cache / f"{stem}.json"
+    is_enhanced = enhancer is not None
+    allow_any_model = config.auto_model_fallback and config.asr_backend == "gemini"
     if not config.force:
         cached = _load_cached_chunk(
             checkpoint_path,
             spec,
             transcriber.model,
-            allow_any_model=config.auto_model_fallback,
+            allow_any_model=allow_any_model,
+            enhanced=is_enhanced,
         )
         if cached is not None:
             return spec, cached[0], cached[1]
@@ -354,7 +394,11 @@ def _process_chunk(
         sample_rate=config.sample_rate,
         bitrate=config.audio_bitrate,
     )
-    transcript, used_model = _call_transcriber(transcriber, chunk_audio)
+    if enhancer is not None:
+        asr_audio = enhancer.enhance_chunk(chunk_audio, file_cache / f"{stem}_enhanced.mp3")
+    else:
+        asr_audio = chunk_audio
+    transcript, used_model = _call_transcriber(transcriber, asr_audio)
     transcript = _fill_chunk_tail(
         source_path=source_path,
         spec=spec,
@@ -362,19 +406,22 @@ def _process_chunk(
         config=config,
         transcriber=transcriber,
         transcript=transcript,
+        enhancer=enhancer,
     )
-    _save_cached_chunk(checkpoint_path, spec, used_model, transcript)
+    _save_cached_chunk(checkpoint_path, spec, used_model, transcript, enhanced=is_enhanced)
     return spec, transcript, used_model
 
 
 def run_pipeline(
     config: PipelineConfig,
     transcriber: ChunkTranscriber | None = None,
+    enhancer: ChunkEnhancer | None = None,
     console: Console | None = None,
 ) -> list[TranscriptSummary]:
     """Discover all media files in voices_dir and transcribe or dry-run them."""
     con = console or Console()
     formats = _validate_formats(config.formats)
+    asr_backend = _validate_asr_backend(config.asr_backend)
 
     files = discover_media_files(config.voices_dir, config.file_filter)
     if not files:
@@ -394,22 +441,43 @@ def run_pipeline(
         return _run_dry_plan(files, config, con)
 
     client: ChunkTranscriber | None = transcriber
+    active_enhancer: ChunkEnhancer | None = enhancer
+    if active_enhancer is None and config.enhance_audio and transcriber is None:
+        active_enhancer = AudioEnhancer(
+            base_url=config.api_base_url,
+            timeout_sec=config.api_timeout_sec,
+            max_retries=config.max_retries,
+            sample_rate=config.sample_rate,
+            bitrate=config.audio_bitrate,
+        )
 
     def _get_client() -> ChunkTranscriber:
         nonlocal client
         if client is None:
-            client = GeminiTranscriber(
-                model=config.model,
-                fallback_models=config.fallback_models,
-                auto_model_fallback=config.auto_model_fallback,
-                discover_models=config.discover_models,
-                language=config.language,
-                extra_instructions=config.extra_instructions,
-                max_retries=config.max_retries,
-                on_model_switch=lambda old_m, new_m, reason: con.print(
-                    f"[yellow]Switching model:[/yellow] {old_m} -> {new_m} ({reason})"
-                ),
-            )
+            if asr_backend == "quds":
+                selected_model = (
+                    QUDS_MODEL_ID if config.model == "gemini-3.5-flash" else config.model
+                )
+                client = QudsTranscriber(
+                    base_url=config.api_base_url,
+                    model=selected_model,
+                    language=config.language,
+                    timeout_sec=config.api_timeout_sec,
+                    max_retries=config.max_retries,
+                )
+            else:
+                client = GeminiTranscriber(
+                    model=config.model,
+                    fallback_models=config.fallback_models,
+                    auto_model_fallback=config.auto_model_fallback,
+                    discover_models=config.discover_models,
+                    language=config.language,
+                    extra_instructions=config.extra_instructions,
+                    max_retries=config.max_retries,
+                    on_model_switch=lambda old_m, new_m, reason: con.print(
+                        f"[yellow]Switching model:[/yellow] {old_m} -> {new_m} ({reason})"
+                    ),
+                )
         return client
 
     summaries: list[TranscriptSummary] = []
@@ -503,6 +571,7 @@ def run_pipeline(
                         file_cache,
                         config,
                         active_client,
+                        active_enhancer,
                     ): spec
                     for spec in specs
                 }
@@ -541,7 +610,8 @@ def run_pipeline(
         con.print(f"[green]Completed:[/green] {written_list} ({len(merged)} segments)")
 
     if config.file_filter is None:
-        index_model = client.model if client is not None else config.model
+        default_index_model = QUDS_MODEL_ID if asr_backend == "quds" else config.model
+        index_model = client.model if client is not None else default_index_model
         write_index_markdown(config.output_dir / "index.md", summaries, model=index_model)
     return summaries
 

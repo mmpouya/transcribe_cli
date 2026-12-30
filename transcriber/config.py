@@ -9,6 +9,12 @@ SUPPORTED_EXTENSIONS: frozenset[str] = frozenset(
 
 SUPPORTED_FORMATS: frozenset[str] = frozenset({"md", "json", "txt", "srt", "docx"})
 
+SUPPORTED_ASR_BACKENDS: frozenset[str] = frozenset({"gemini", "quds"})
+
+DEFAULT_API_BASE_URL: str = "http://80.191.92.187:8040"
+
+QUDS_MODEL_ID: str = "hojreh/Quds-v4-onnx"
+
 DEFAULT_FALLBACK_MODELS: tuple[str, ...] = (
     "gemini-3.5-flash",
     "gemini-3.8-flash",
@@ -51,6 +57,10 @@ class PipelineConfig:
     force: bool = False
     file_filter: str | None = None
     dry_run: bool = False
+    asr_backend: str = "gemini"
+    api_base_url: str = DEFAULT_API_BASE_URL
+    enhance_audio: bool = True
+    api_timeout_sec: float = 300.0
 
     @property
     def target_chunk_sec(self) -> float:

@@ -66,6 +66,20 @@ TRANSCRIPTION_PROMPT = build_transcription_prompt()
 _RETRYABLE_STATUS_CODES = {408, 429, 500, 502, 503, 504}
 _RETRY_DELAY_RE = re.compile(r"retryDelay['\"]?:\s*['\"]?(\d+(?:\.\d+)?)s", re.IGNORECASE)
 
+_NETWORK_ERRORS: tuple[type[Exception], ...] = (TimeoutError, ConnectionError, OSError)
+try:
+    import httpx2 as _httpx2
+
+    _NETWORK_ERRORS = (*_NETWORK_ERRORS, _httpx2.TransportError)
+except ImportError:
+    pass
+try:
+    import httpcore2 as _httpcore2
+
+    _NETWORK_ERRORS = (*_NETWORK_ERRORS, _httpcore2.ProtocolError)
+except ImportError:
+    pass
+
 
 def list_audio_capable_models(client: object) -> list[str]:
     """Return available Gemini multimodal model names supporting generateContent."""
@@ -306,7 +320,7 @@ class GeminiTranscriber:
                             continue
                     raise
 
-                except (TimeoutError, ConnectionError, OSError, ValueError, RuntimeError) as exc:
+                except (*_NETWORK_ERRORS, ValueError, RuntimeError) as exc:
                     last_error = exc
                     if attempt_on_current < self.max_retries:
                         delay = min(30.0, (2.0**attempt_on_current) + random.uniform(0.2, 1.0))
@@ -328,7 +342,7 @@ class GeminiTranscriber:
                 uploaded = self._client.files.upload(file=str(audio_path))
                 self._wait_for_active(uploaded.name)
                 return uploaded
-            except (genai_errors.APIError, TimeoutError, ConnectionError, OSError, RuntimeError) as exc:
+            except (genai_errors.APIError, *_NETWORK_ERRORS, RuntimeError) as exc:
                 last_error = exc
                 if isinstance(exc, genai_errors.APIError) and exc.code not in _RETRYABLE_STATUS_CODES:
                     raise
