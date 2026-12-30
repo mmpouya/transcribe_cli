@@ -18,6 +18,7 @@ from transcriber.config import (
     DEFAULT_FALLBACK_MODELS,
     QUDS_MODEL_ID,
     PipelineConfig,
+    load_enhancer_config_from_env,
 )
 from transcriber.gemini_client import list_audio_capable_models
 from transcriber.pipeline import run_pipeline
@@ -73,19 +74,25 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--api-base-url",
-        default=DEFAULT_API_BASE_URL,
-        help=f"Base URL for audio enhancement and Quds ASR API (default: {DEFAULT_API_BASE_URL}).",
+        default=None,
+        help=(
+            "Base URL for Quds ASR API and default enhancer URL "
+            f"(overrides ENHANCER_BASE_URL; default: {DEFAULT_API_BASE_URL})."
+        ),
     )
     parser.add_argument(
         "--no-enhance",
         action="store_true",
-        help="Skip enhancing each audio chunk via /enhance/ before ASR.",
+        help="Skip enhancing each audio chunk via /enhance/ before ASR (overrides ENHANCER_ENABLED).",
     )
     parser.add_argument(
         "--api-timeout",
         type=float,
-        default=300.0,
-        help="HTTP timeout in seconds for enhancement and Quds ASR API calls (default: 300).",
+        default=None,
+        help=(
+            "HTTP timeout in seconds for enhancement and Quds ASR API calls "
+            "(overrides ENHANCER_TIMEOUT_SEC; default: 300)."
+        ),
     )
     parser.add_argument(
         "-m",
@@ -247,6 +254,15 @@ def main(argv: list[str] | None = None) -> int:
             if args.fallback_models
             else DEFAULT_FALLBACK_MODELS
         )
+        enhancer_env = load_enhancer_config_from_env()
+        api_base_url = args.api_base_url or DEFAULT_API_BASE_URL
+        enhancer_base_url = args.api_base_url or enhancer_env.base_url
+        api_timeout_sec = args.api_timeout if args.api_timeout is not None else 300.0
+        enhancer_timeout_sec = (
+            args.api_timeout if args.api_timeout is not None else enhancer_env.timeout_sec
+        )
+        enhance_audio = (not args.no_enhance) and enhancer_env.enabled
+
         step = "all" if args.command == "run" else args.command
         if step == "prepare":
             formats = ("md", "json")
@@ -269,9 +285,12 @@ def main(argv: list[str] | None = None) -> int:
             force=args.force,
             keep_cache=args.keep_cache,
             asr_backend=args.asr_backend,
-            api_base_url=args.api_base_url,
-            enhance_audio=not args.no_enhance,
-            api_timeout_sec=args.api_timeout,
+            api_base_url=api_base_url,
+            enhance_audio=enhance_audio,
+            api_timeout_sec=api_timeout_sec,
+            enhancer_base_url=enhancer_base_url,
+            enhancer_timeout_sec=enhancer_timeout_sec,
+            enhancer_max_retries=enhancer_env.max_retries,
             step=step,
         )
         run_pipeline(config=config, console=console)

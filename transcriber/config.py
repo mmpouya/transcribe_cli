@@ -1,5 +1,6 @@
 """Configuration defaults for the transcription pipeline."""
 
+import os
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -30,6 +31,65 @@ DEFAULT_FALLBACK_MODELS: tuple[str, ...] = (
     "gemini-2.5-flash-lite",
     "gemini-2.5-pro",
 )
+
+
+def _parse_env_bool(name: str, default: bool) -> bool:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    cleaned = raw.strip().lower()
+    if cleaned in ("1", "true", "yes", "on"):
+        return True
+    if cleaned in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(f"Invalid boolean for {name}: {raw!r} (expected true/false).")
+
+
+def _parse_env_float(name: str, default: float) -> float:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = float(raw.strip())
+    except ValueError as exc:
+        raise ValueError(f"Invalid float for {name}: {raw!r}.") from exc
+    if value <= 0:
+        raise ValueError(f"{name} must be positive, got {value}.")
+    return value
+
+
+def _parse_env_int(name: str, default: int) -> int:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = int(raw.strip())
+    except ValueError as exc:
+        raise ValueError(f"Invalid integer for {name}: {raw!r}.") from exc
+    if value < 0:
+        raise ValueError(f"{name} must be non-negative, got {value}.")
+    return value
+
+
+@dataclass(frozen=True, slots=True)
+class EnhancerConfig:
+    """Audio enhancement settings loaded from environment variables (.env)."""
+
+    enabled: bool = True
+    base_url: str = DEFAULT_API_BASE_URL
+    timeout_sec: float = 300.0
+    max_retries: int = 5
+
+
+def load_enhancer_config_from_env() -> EnhancerConfig:
+    """Read enhancer settings from environment variables (populated by load_dotenv)."""
+    base_url = (os.getenv("ENHANCER_BASE_URL") or "").strip() or DEFAULT_API_BASE_URL
+    return EnhancerConfig(
+        enabled=_parse_env_bool("ENHANCER_ENABLED", True),
+        base_url=base_url,
+        timeout_sec=_parse_env_float("ENHANCER_TIMEOUT_SEC", 300.0),
+        max_retries=_parse_env_int("ENHANCER_MAX_RETRIES", 5),
+    )
 
 
 @dataclass(slots=True)
@@ -63,7 +123,30 @@ class PipelineConfig:
     api_base_url: str = DEFAULT_API_BASE_URL
     enhance_audio: bool = True
     api_timeout_sec: float = 300.0
+    enhancer_base_url: str | None = None
+    enhancer_timeout_sec: float | None = None
+    enhancer_max_retries: int | None = None
     step: str = "all"
+
+    @property
+    def resolved_enhancer_base_url(self) -> str:
+        return self.enhancer_base_url or self.api_base_url
+
+    @property
+    def resolved_enhancer_timeout_sec(self) -> float:
+        return (
+            self.enhancer_timeout_sec
+            if self.enhancer_timeout_sec is not None
+            else self.api_timeout_sec
+        )
+
+    @property
+    def resolved_enhancer_max_retries(self) -> int:
+        return (
+            self.enhancer_max_retries
+            if self.enhancer_max_retries is not None
+            else self.max_retries
+        )
 
     @property
     def target_chunk_sec(self) -> float:

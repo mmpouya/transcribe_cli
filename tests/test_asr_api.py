@@ -544,3 +544,37 @@ def test_cli_prepare_and_transcribe_subcommands(monkeypatch) -> None:
     assert captured[-1].step == "all"
     assert captured[-1].effective_overlap_sec == 10.0
     assert captured[-1].effective_window_sec == 30.0
+
+
+def test_enhancer_config_loaded_from_env_and_overridden_by_cli(monkeypatch) -> None:
+    from transcriber.config import load_enhancer_config_from_env
+
+    monkeypatch.setenv("ENHANCER_ENABLED", "false")
+    monkeypatch.setenv("ENHANCER_BASE_URL", "http://enhancer-env:9100")
+    monkeypatch.setenv("ENHANCER_TIMEOUT_SEC", "120")
+    monkeypatch.setenv("ENHANCER_MAX_RETRIES", "2")
+
+    env_cfg = load_enhancer_config_from_env()
+    assert env_cfg.enabled is False
+    assert env_cfg.base_url == "http://enhancer-env:9100"
+    assert env_cfg.timeout_sec == 120.0
+    assert env_cfg.max_retries == 2
+
+    captured: list[PipelineConfig] = []
+    monkeypatch.setattr(cli_main, "run_pipeline", lambda config, console=None: captured.append(config) or [])
+
+    assert cli_main.main(["prepare"]) == 0
+    assert captured[-1].enhance_audio is False
+    assert captured[-1].resolved_enhancer_base_url == "http://enhancer-env:9100"
+    assert captured[-1].resolved_enhancer_timeout_sec == 120.0
+    assert captured[-1].resolved_enhancer_max_retries == 2
+
+    # CLI flags override .env base URL and timeout
+    assert cli_main.main(["prepare", "--api-base-url", "http://cli:9999", "--api-timeout", "45"]) == 0
+    assert captured[-1].resolved_enhancer_base_url == "http://cli:9999"
+    assert captured[-1].resolved_enhancer_timeout_sec == 45.0
+
+    # Invalid values fail loudly
+    monkeypatch.setenv("ENHANCER_ENABLED", "maybe")
+    with pytest.raises(ValueError, match="ENHANCER_ENABLED"):
+        load_enhancer_config_from_env()

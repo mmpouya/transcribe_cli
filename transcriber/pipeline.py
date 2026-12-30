@@ -595,17 +595,17 @@ def run_pipeline(
     elif step == "prepare":
         if active_enhancer is None and config.enhance_audio:
             active_enhancer = AudioEnhancer(
-                base_url=config.api_base_url,
-                timeout_sec=config.api_timeout_sec,
-                max_retries=config.max_retries,
+                base_url=config.resolved_enhancer_base_url,
+                timeout_sec=config.resolved_enhancer_timeout_sec,
+                max_retries=config.resolved_enhancer_max_retries,
                 sample_rate=config.sample_rate,
                 bitrate=config.audio_bitrate,
             )
     elif active_enhancer is None and config.enhance_audio and transcriber is None:
         active_enhancer = AudioEnhancer(
-            base_url=config.api_base_url,
-            timeout_sec=config.api_timeout_sec,
-            max_retries=config.max_retries,
+            base_url=config.resolved_enhancer_base_url,
+            timeout_sec=config.resolved_enhancer_timeout_sec,
+            max_retries=config.resolved_enhancer_max_retries,
             sample_rate=config.sample_rate,
             bitrate=config.audio_bitrate,
         )
