@@ -97,6 +97,12 @@ uv run python main.py -m gemini-3.5-flash --no-auto-fallback
 # Use self-hosted Quds ASR (hojreh/Quds-v4-onnx only) instead of Gemini
 uv run python main.py --asr-backend quds
 
+# Split chunking+enhancing and transcribing into two separate steps:
+# 1) Chunk and enhance only (writes manifest.json in .transcription_cache/; no ASR key needed)
+uv run python main.py prepare -f "lecture-01" --chunk-minutes 0.5
+# 2) Transcribe already-prepared chunks only (skips /enhance/, keeps cache for re-transcription)
+uv run python main.py transcribe -f "lecture-01" --asr-backend quds --formats md,json,docx
+
 # Skip audio enhancement before ASR
 uv run python main.py --no-enhance
 ```

@@ -27,6 +27,7 @@ from transcriber.config import (
     SUPPORTED_ASR_BACKENDS,
     SUPPORTED_EXTENSIONS,
     SUPPORTED_FORMATS,
+    SUPPORTED_STEPS,
     PipelineConfig,
 )
 from transcriber.formatter import (
@@ -104,6 +105,76 @@ def _validate_asr_backend(backend: str) -> str:
             f"Choose from: {', '.join(sorted(SUPPORTED_ASR_BACKENDS))}."
         )
     return normalized
+
+
+def _validate_step(step: str) -> str:
+    normalized = (step or "all").strip().lower()
+    if normalized not in SUPPORTED_STEPS:
+        raise ValueError(
+            f"Unsupported pipeline step: {step!r}. "
+            f"Choose from: {', '.join(sorted(SUPPORTED_STEPS))}."
+        )
+    return normalized
+
+
+def _manifest_path(file_cache: Path) -> Path:
+    return file_cache / "manifest.json"
+
+
+def _write_manifest(
+    file_cache: Path,
+    rel_path: Path,
+    duration: float,
+    chunk_minutes: float,
+    enhanced: bool,
+    entries: list[dict],
+) -> Path:
+    file_cache.mkdir(parents=True, exist_ok=True)
+    ordered = sorted(entries, key=lambda item: int(item["index"]))
+    payload = {
+        "source_file": rel_path.as_posix(),
+        "duration_seconds": round(duration, 3),
+        "chunk_minutes": chunk_minutes,
+        "enhanced": enhanced,
+        "chunks": ordered,
+    }
+    out = _manifest_path(file_cache)
+    tmp = out.with_suffix(".tmp.json")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(out)
+    return out
+
+
+def _load_manifest(
+    file_cache: Path,
+) -> tuple[float, float, bool, list[tuple[ChunkSpec, Path, bool]]] | None:
+    path = _manifest_path(file_cache)
+    if not path.exists():
+        return None
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        duration = float(raw["duration_seconds"])
+        chunk_minutes = float(raw.get("chunk_minutes", 0.0))
+        manifest_enhanced = bool(raw.get("enhanced", False))
+        raw_chunks = raw["chunks"]
+        if not isinstance(raw_chunks, list) or not raw_chunks:
+            return None
+        loaded: list[tuple[ChunkSpec, Path, bool]] = []
+        for item in raw_chunks:
+            spec = ChunkSpec(
+                index=int(item["index"]),
+                start_sec=float(item["start_sec"]),
+                end_sec=float(item["end_sec"]),
+                overlap_with_prev=float(item.get("overlap_with_prev", 0.0)),
+            )
+            audio_path = file_cache / str(item["audio"])
+            if not audio_path.exists() or audio_path.stat().st_size == 0:
+                return None
+            loaded.append((spec, audio_path, bool(item.get("enhanced", manifest_enhanced))))
+        loaded.sort(key=lambda item: item[0].index)
+        return duration, chunk_minutes, manifest_enhanced, loaded
+    except Exception:
+        return None
 
 
 def _file_cache_dir(cache_dir: Path, rel_path: Path) -> Path:
@@ -363,6 +434,82 @@ def _fill_chunk_tail(
     return ChunkTranscript(segments=combined)
 
 
+def _prepare_chunk(
+    source_path: Path,
+    spec: ChunkSpec,
+    file_cache: Path,
+    config: PipelineConfig,
+    enhancer: ChunkEnhancer | None = None,
+) -> dict:
+    stem = f"chunk_{spec.index:04d}_{int(round(spec.start_sec))}_{int(round(spec.end_sec))}"
+    raw_audio = file_cache / f"{stem}.mp3"
+    enhanced_audio = file_cache / f"{stem}_enhanced.mp3"
+    if config.force:
+        if raw_audio.exists():
+            raw_audio.unlink()
+        if enhanced_audio.exists():
+            enhanced_audio.unlink()
+    extract_chunk(
+        source=source_path,
+        spec=spec,
+        out_path=raw_audio,
+        sample_rate=config.sample_rate,
+        bitrate=config.audio_bitrate,
+    )
+    if enhancer is not None:
+        asr_audio = enhancer.enhance_chunk(raw_audio, enhanced_audio)
+        is_enhanced = True
+    else:
+        asr_audio = raw_audio
+        is_enhanced = False
+    return {
+        "index": spec.index,
+        "start_sec": spec.start_sec,
+        "end_sec": spec.end_sec,
+        "overlap_with_prev": spec.overlap_with_prev,
+        "raw_audio": raw_audio.name,
+        "audio": asr_audio.name,
+        "enhanced": is_enhanced,
+    }
+
+
+def _transcribe_prepared_chunk(
+    source_path: Path,
+    spec: ChunkSpec,
+    asr_audio: Path,
+    is_enhanced: bool,
+    file_cache: Path,
+    config: PipelineConfig,
+    transcriber: ChunkTranscriber,
+) -> tuple[ChunkSpec, ChunkTranscript, str]:
+    stem = f"chunk_{spec.index:04d}_{int(round(spec.start_sec))}_{int(round(spec.end_sec))}"
+    checkpoint_path = file_cache / f"{stem}.json"
+    allow_any_model = config.auto_model_fallback and config.asr_backend == "gemini"
+    if not config.force:
+        cached = _load_cached_chunk(
+            checkpoint_path,
+            spec,
+            transcriber.model,
+            allow_any_model=allow_any_model,
+            enhanced=is_enhanced,
+        )
+        if cached is not None:
+            return spec, cached[0], cached[1]
+
+    transcript, used_model = _call_transcriber(transcriber, asr_audio)
+    transcript = _fill_chunk_tail(
+        source_path=source_path,
+        spec=spec,
+        file_cache=file_cache,
+        config=config,
+        transcriber=transcriber,
+        transcript=transcript,
+        enhancer=None,
+    )
+    _save_cached_chunk(checkpoint_path, spec, used_model, transcript, enhanced=is_enhanced)
+    return spec, transcript, used_model
+
+
 def _process_chunk(
     source_path: Path,
     spec: ChunkSpec,
@@ -418,9 +565,10 @@ def run_pipeline(
     enhancer: ChunkEnhancer | None = None,
     console: Console | None = None,
 ) -> list[TranscriptSummary]:
-    """Discover all media files in voices_dir and transcribe or dry-run them."""
+    """Discover all media files in voices_dir and prepare, transcribe, or dry-run them."""
     con = console or Console()
-    formats = _validate_formats(config.formats)
+    step = _validate_step(config.step)
+    formats = _validate_formats(config.formats) if step != "prepare" else config.formats
     asr_backend = _validate_asr_backend(config.asr_backend)
 
     files = discover_media_files(config.voices_dir, config.file_filter)
@@ -442,7 +590,18 @@ def run_pipeline(
 
     client: ChunkTranscriber | None = transcriber
     active_enhancer: ChunkEnhancer | None = enhancer
-    if active_enhancer is None and config.enhance_audio and transcriber is None:
+    if step == "transcribe":
+        active_enhancer = None
+    elif step == "prepare":
+        if active_enhancer is None and config.enhance_audio:
+            active_enhancer = AudioEnhancer(
+                base_url=config.api_base_url,
+                timeout_sec=config.api_timeout_sec,
+                max_retries=config.max_retries,
+                sample_rate=config.sample_rate,
+                bitrate=config.audio_bitrate,
+            )
+    elif active_enhancer is None and config.enhance_audio and transcriber is None:
         active_enhancer = AudioEnhancer(
             base_url=config.api_base_url,
             timeout_sec=config.api_timeout_sec,
@@ -484,6 +643,101 @@ def run_pipeline(
 
     for file_idx, src_path in enumerate(files, start=1):
         rel_path = src_path.relative_to(config.voices_dir)
+        file_cache = _file_cache_dir(config.cache_dir, rel_path)
+
+        if step == "prepare":
+            want_enhanced = active_enhancer is not None
+            if not config.force:
+                existing_manifest = _load_manifest(file_cache)
+                if (
+                    existing_manifest is not None
+                    and existing_manifest[2] == want_enhanced
+                    and abs(existing_manifest[1] - config.chunk_minutes) < 1e-6
+                ):
+                    dur, _, _, items = existing_manifest
+                    con.print(
+                        f"[cyan][{file_idx}/{len(files)}] Skipping prepared:[/cyan] "
+                        f"{rel_path.as_posix()} ({len(items)} chunks)"
+                    )
+                    summaries.append(
+                        TranscriptSummary(
+                            source_rel_path=rel_path.as_posix(),
+                            duration_seconds=dur,
+                            segment_count=len(items),
+                        )
+                    )
+                    continue
+
+            _ensure_ffmpeg_once()
+            con.print(
+                f"[bold][{file_idx}/{len(files)}] Preparing chunks:[/bold] {rel_path.as_posix()}"
+            )
+            duration = probe_duration(src_path)
+            silences = detect_silences(
+                src_path,
+                noise_db=config.silence_noise_db,
+                min_duration=config.silence_min_duration_sec,
+            )
+            specs = plan_chunks(
+                duration=duration,
+                silences=silences,
+                target_sec=config.target_chunk_sec,
+                window_sec=config.effective_window_sec,
+                overlap_sec=config.effective_overlap_sec,
+            )
+            entries: list[dict] = []
+            task_label = "Enhancing" if want_enhanced else "Chunking"
+            with Progress(
+                SpinnerColumn(),
+                TextColumn("[progress.description]{task.description}"),
+                BarColumn(),
+                MofNCompleteColumn(),
+                TimeElapsedColumn(),
+                console=con,
+            ) as progress:
+                task_id = progress.add_task(
+                    f"{task_label} {rel_path.name}",
+                    total=len(specs),
+                )
+                workers = max(1, min(config.concurrency, len(specs)))
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    futures = {
+                        pool.submit(
+                            _prepare_chunk,
+                            src_path,
+                            spec,
+                            file_cache,
+                            config,
+                            active_enhancer,
+                        ): spec
+                        for spec in specs
+                    }
+                    for fut in as_completed(futures):
+                        entries.append(fut.result())
+                        progress.advance(task_id)
+
+            manifest = _write_manifest(
+                file_cache=file_cache,
+                rel_path=rel_path,
+                duration=duration,
+                chunk_minutes=config.chunk_minutes,
+                enhanced=want_enhanced,
+                entries=entries,
+            )
+            summaries.append(
+                TranscriptSummary(
+                    source_rel_path=rel_path.as_posix(),
+                    duration_seconds=duration,
+                    segment_count=len(entries),
+                )
+            )
+            mode_label = "enhanced" if want_enhanced else "raw"
+            con.print(
+                f"[green]Prepared:[/green] {rel_path.as_posix()} "
+                f"({len(entries)} {mode_label} chunks -> {manifest.as_posix()})"
+            )
+            continue
+
         out_paths = _format_paths(config.output_dir, rel_path, formats)
 
         if not config.force:
@@ -528,59 +782,104 @@ def run_pipeline(
         _ensure_ffmpeg_once()
         active_client = _get_client()
 
-        con.print(
-            f"[bold][{file_idx}/{len(files)}] Planning chunks:[/bold] {rel_path.as_posix()}"
-        )
-        duration = probe_duration(src_path)
-        silences = detect_silences(
-            src_path,
-            noise_db=config.silence_noise_db,
-            min_duration=config.silence_min_duration_sec,
-        )
-        specs = plan_chunks(
-            duration=duration,
-            silences=silences,
-            target_sec=config.target_chunk_sec,
-            window_sec=config.silence_window_sec,
-            overlap_sec=config.overlap_sec,
-        )
-
-        file_cache = _file_cache_dir(config.cache_dir, rel_path)
         chunk_results: list[tuple[ChunkSpec, ChunkTranscript]] = []
         used_models: list[str] = []
 
-        with Progress(
-            SpinnerColumn(),
-            TextColumn("[progress.description]{task.description}"),
-            BarColumn(),
-            MofNCompleteColumn(),
-            TimeElapsedColumn(),
-            console=con,
-        ) as progress:
-            task_id = progress.add_task(
-                f"Transcribing {rel_path.name}",
-                total=len(specs),
+        if step == "transcribe":
+            loaded = _load_manifest(file_cache)
+            if loaded is None:
+                raise FileNotFoundError(
+                    f"No prepared chunks found for '{rel_path.as_posix()}' in {file_cache}. "
+                    "Run 'python main.py prepare' first (or run without a subcommand for the full pipeline)."
+                )
+            duration, _, _, prepared_items = loaded
+            con.print(
+                f"[bold][{file_idx}/{len(files)}] Transcribing prepared chunks:[/bold] "
+                f"{rel_path.as_posix()} ({len(prepared_items)} chunks)"
             )
-            workers = max(1, min(config.concurrency, len(specs)))
-            with ThreadPoolExecutor(max_workers=workers) as pool:
-                futures = {
-                    pool.submit(
-                        _process_chunk,
-                        src_path,
-                        spec,
-                        file_cache,
-                        config,
-                        active_client,
-                        active_enhancer,
-                    ): spec
-                    for spec in specs
-                }
-                for fut in as_completed(futures):
-                    spec, transcript, used_model = fut.result()
-                    chunk_results.append((spec, transcript))
-                    if used_model not in used_models:
-                        used_models.append(used_model)
-                    progress.advance(task_id)
+            with Progress(
+                SpinnerColumn(),
+                TextColumn("[progress.description]{task.description}"),
+                BarColumn(),
+                MofNCompleteColumn(),
+                TimeElapsedColumn(),
+                console=con,
+            ) as progress:
+                task_id = progress.add_task(
+                    f"Transcribing {rel_path.name}",
+                    total=len(prepared_items),
+                )
+                workers = max(1, min(config.concurrency, len(prepared_items)))
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    futures = {
+                        pool.submit(
+                            _transcribe_prepared_chunk,
+                            src_path,
+                            spec,
+                            audio_path,
+                            is_enhanced,
+                            file_cache,
+                            config,
+                            active_client,
+                        ): spec
+                        for spec, audio_path, is_enhanced in prepared_items
+                    }
+                    for fut in as_completed(futures):
+                        spec, transcript, used_model = fut.result()
+                        chunk_results.append((spec, transcript))
+                        if used_model not in used_models:
+                            used_models.append(used_model)
+                        progress.advance(task_id)
+        else:
+            con.print(
+                f"[bold][{file_idx}/{len(files)}] Planning chunks:[/bold] {rel_path.as_posix()}"
+            )
+            duration = probe_duration(src_path)
+            silences = detect_silences(
+                src_path,
+                noise_db=config.silence_noise_db,
+                min_duration=config.silence_min_duration_sec,
+            )
+            specs = plan_chunks(
+                duration=duration,
+                silences=silences,
+                target_sec=config.target_chunk_sec,
+                window_sec=config.effective_window_sec,
+                overlap_sec=config.effective_overlap_sec,
+            )
+
+            with Progress(
+                SpinnerColumn(),
+                TextColumn("[progress.description]{task.description}"),
+                BarColumn(),
+                MofNCompleteColumn(),
+                TimeElapsedColumn(),
+                console=con,
+            ) as progress:
+                task_id = progress.add_task(
+                    f"Transcribing {rel_path.name}",
+                    total=len(specs),
+                )
+                workers = max(1, min(config.concurrency, len(specs)))
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    futures = {
+                        pool.submit(
+                            _process_chunk,
+                            src_path,
+                            spec,
+                            file_cache,
+                            config,
+                            active_client,
+                            active_enhancer,
+                        ): spec
+                        for spec in specs
+                    }
+                    for fut in as_completed(futures):
+                        spec, transcript, used_model = fut.result()
+                        chunk_results.append((spec, transcript))
+                        if used_model not in used_models:
+                            used_models.append(used_model)
+                        progress.advance(task_id)
 
         model_label = ", ".join(used_models) if used_models else active_client.model
         merged = merge_chunk_results(chunk_results)
@@ -594,7 +893,7 @@ def run_pipeline(
             language=config.language,
         )
 
-        if not config.keep_cache and file_cache.exists():
+        if step == "all" and not config.keep_cache and file_cache.exists():
             shutil.rmtree(file_cache, ignore_errors=True)
 
         summaries.append(
@@ -609,7 +908,7 @@ def run_pipeline(
         written_list = ", ".join(p.as_posix() for p in out_paths.values())
         con.print(f"[green]Completed:[/green] {written_list} ({len(merged)} segments)")
 
-    if config.file_filter is None:
+    if step != "prepare" and config.file_filter is None:
         default_index_model = QUDS_MODEL_ID if asr_backend == "quds" else config.model
         index_model = client.model if client is not None else default_index_model
         write_index_markdown(config.output_dir / "index.md", summaries, model=index_model)
@@ -644,8 +943,8 @@ def _run_dry_plan(
             duration=duration,
             silences=silences,
             target_sec=config.target_chunk_sec,
-            window_sec=config.silence_window_sec,
-            overlap_sec=config.overlap_sec,
+            window_sec=config.effective_window_sec,
+            overlap_sec=config.effective_overlap_sec,
         )
         overlap_cuts = sum(1 for s in specs if s.overlap_with_prev > 0)
         est_tokens = int(duration * 25)

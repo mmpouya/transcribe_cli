@@ -11,6 +11,8 @@ SUPPORTED_FORMATS: frozenset[str] = frozenset({"md", "json", "txt", "srt", "docx
 
 SUPPORTED_ASR_BACKENDS: frozenset[str] = frozenset({"gemini", "quds"})
 
+SUPPORTED_STEPS: frozenset[str] = frozenset({"all", "prepare", "transcribe"})
+
 DEFAULT_API_BASE_URL: str = "http://80.191.92.187:8040"
 
 QUDS_MODEL_ID: str = "hojreh/Quds-v4-onnx"
@@ -61,8 +63,19 @@ class PipelineConfig:
     api_base_url: str = DEFAULT_API_BASE_URL
     enhance_audio: bool = True
     api_timeout_sec: float = 300.0
+    step: str = "all"
 
     @property
     def target_chunk_sec(self) -> float:
         """Target chunk length in seconds."""
         return self.chunk_minutes * 60.0
+
+    @property
+    def effective_window_sec(self) -> float:
+        """Silence search window clamped proportionally for very short chunks."""
+        return min(self.silence_window_sec, self.target_chunk_sec * 0.25)
+
+    @property
+    def effective_overlap_sec(self) -> float:
+        """Fallback overlap clamped proportionally for very short chunks."""
+        return min(self.overlap_sec, self.target_chunk_sec * 0.2)

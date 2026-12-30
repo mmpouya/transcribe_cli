@@ -394,3 +394,153 @@ def test_cli_quds_backend_enforces_model_and_flags(monkeypatch) -> None:
     # Rejects any non-Quds model when --asr-backend quds
     rc = cli_main.main(["--asr-backend", "quds", "-m", "gemini-3.5-flash", "--formats", "json"])
     assert rc == 1
+
+
+def test_split_prepare_and_transcribe_commands(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(pipeline, "probe_duration", lambda path: 900.0)
+    monkeypatch.setattr(pipeline, "detect_silences", lambda path, **kw: [(480.0, 482.0)])
+
+    extract_calls: list[str] = []
+
+    def fake_extract(source: Path, spec, out_path: Path, **kw) -> Path:
+        extract_calls.append(out_path.name)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_bytes(b"raw-mp3")
+        return out_path
+
+    monkeypatch.setattr(pipeline, "extract_chunk", fake_extract)
+
+    class FakeEnhancer:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, str]] = []
+
+        def enhance_chunk(self, audio_path: Path, out_path: Path) -> Path:
+            self.calls.append((audio_path.name, out_path.name))
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_bytes(b"enhanced-mp3")
+            return out_path
+
+    class FakeQuds:
+        model = QUDS_MODEL_ID
+
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+
+        def transcribe_chunk(self, audio_path: Path) -> ChunkTranscript:
+            self.calls.append(audio_path.name)
+            return ChunkTranscript(
+                segments=[
+                    TranscriptSegment(
+                        start_time="00:00",
+                        end_time="07:50",
+                        text=f"متن {audio_path.stem}",
+                    )
+                ]
+            )
+
+    voices_dir = tmp_path / "voices"
+    voices_dir.mkdir()
+    (voices_dir / "session.m4a").write_bytes(b"dummy")
+    out_dir = tmp_path / "transcripts"
+    cache_dir = tmp_path / ".cache"
+
+    # Step 1: prepare (chunk + enhance only; no transcriber, no transcripts, no index.md)
+    enhancer = FakeEnhancer()
+    prepare_cfg = PipelineConfig(
+        voices_dir=voices_dir,
+        output_dir=out_dir,
+        cache_dir=cache_dir,
+        step="prepare",
+        enhance_audio=True,
+    )
+    pipeline.run_pipeline(prepare_cfg, transcriber=None, enhancer=enhancer, console=Console(quiet=True))
+    assert len(extract_calls) == 2
+    assert len(enhancer.calls) == 2
+    assert not (out_dir / "session.json").exists()
+    assert not (out_dir / "index.md").exists()
+
+    file_cache = pipeline._file_cache_dir(cache_dir, Path("session.m4a"))
+    manifest = file_cache / "manifest.json"
+    assert manifest.exists()
+    manifest_data = json.loads(manifest.read_text(encoding="utf-8"))
+    assert manifest_data["enhanced"] is True
+    assert [c["audio"] for c in manifest_data["chunks"]] == [
+        "chunk_0000_0_481_enhanced.mp3",
+        "chunk_0001_481_900_enhanced.mp3",
+    ]
+
+    # Running prepare again skips already-prepared file
+    pipeline.run_pipeline(prepare_cfg, transcriber=None, enhancer=enhancer, console=Console(quiet=True))
+    assert len(enhancer.calls) == 2
+
+    # Step 2: transcribe (uses manifest only; never calls enhancer or extract_chunk)
+    extract_calls.clear()
+    quds = FakeQuds()
+    transcribe_cfg = PipelineConfig(
+        voices_dir=voices_dir,
+        output_dir=out_dir,
+        cache_dir=cache_dir,
+        step="transcribe",
+        asr_backend="quds",
+        model=QUDS_MODEL_ID,
+        enhance_audio=True,  # must still NOT call enhancer in transcribe step
+    )
+    pipeline.run_pipeline(transcribe_cfg, transcriber=quds, enhancer=enhancer, console=Console(quiet=True))
+    assert extract_calls == []
+    assert len(enhancer.calls) == 2  # untouched
+    assert quds.calls == [
+        "chunk_0000_0_481_enhanced.mp3",
+        "chunk_0001_481_900_enhanced.mp3",
+    ]
+    assert (out_dir / "session.json").exists()
+    assert (out_dir / "index.md").exists()
+    assert manifest.exists()  # kept intact for re-transcribing with another backend
+
+
+def test_transcribe_step_requires_prepared_manifest(tmp_path: Path) -> None:
+    voices_dir = tmp_path / "voices"
+    voices_dir.mkdir()
+    (voices_dir / "unprepared.m4a").write_bytes(b"dummy")
+
+    class DummyTranscriber:
+        model = QUDS_MODEL_ID
+
+        def transcribe_chunk(self, audio_path: Path) -> ChunkTranscript:
+            return ChunkTranscript()
+
+    cfg = PipelineConfig(
+        voices_dir=voices_dir,
+        output_dir=tmp_path / "out",
+        cache_dir=tmp_path / ".cache",
+        step="transcribe",
+        asr_backend="quds",
+        model=QUDS_MODEL_ID,
+    )
+    with pytest.raises(FileNotFoundError, match="prepare"):
+        pipeline.run_pipeline(cfg, transcriber=DummyTranscriber(), console=Console(quiet=True))
+
+
+def test_cli_prepare_and_transcribe_subcommands(monkeypatch) -> None:
+    captured: list[PipelineConfig] = []
+
+    def fake_run_pipeline(config: PipelineConfig, console=None):
+        captured.append(config)
+        return []
+
+    monkeypatch.setattr(cli_main, "run_pipeline", fake_run_pipeline)
+
+    assert cli_main.main(["prepare", "-f", "session9", "--chunk-minutes", "0.25"]) == 0
+    assert captured[-1].step == "prepare"
+    assert captured[-1].chunk_minutes == 0.25
+    assert captured[-1].effective_overlap_sec == 3.0
+    assert captured[-1].effective_window_sec == 3.75
+
+    assert cli_main.main(["transcribe", "-f", "session9", "--asr-backend", "quds", "--formats", "md,json"]) == 0
+    assert captured[-1].step == "transcribe"
+    assert captured[-1].asr_backend == "quds"
+    assert captured[-1].model == QUDS_MODEL_ID
+
+    assert cli_main.main(["--formats", "md,json"]) == 0
+    assert captured[-1].step == "all"
+    assert captured[-1].effective_overlap_sec == 10.0
+    assert captured[-1].effective_window_sec == 30.0

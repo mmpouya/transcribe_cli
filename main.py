@@ -28,9 +28,21 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="gemini-transcribe",
         description=(
-            "Transcribe long audio and video files with Gemini using silence-aware chunking, "
-            "tail recovery, checkpoint resume, and automatic model fallback."
+            "Transcribe long audio and video files with silence-aware chunking, optional "
+            "audio enhancement (/enhance/), tail recovery, and checkpoint resume.\n"
+            "Commands:\n"
+            "  prepare     Chunk and enhance audio only (writes manifest.json in cache)\n"
+            "  transcribe  Transcribe already-prepared chunks only (skips enhancement)\n"
+            "  run         Run both steps together (default when omitted)"
         ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument(
+        "command",
+        nargs="?",
+        choices=("prepare", "transcribe", "run"),
+        default="run",
+        help="Pipeline command: 'prepare' (chunk + enhance), 'transcribe' (ASR only), or 'run' (both, default).",
     )
     parser.add_argument(
         "-i",
@@ -235,7 +247,11 @@ def main(argv: list[str] | None = None) -> int:
             if args.fallback_models
             else DEFAULT_FALLBACK_MODELS
         )
-        formats = _resolve_formats(args, console)
+        step = "all" if args.command == "run" else args.command
+        if step == "prepare":
+            formats = ("md", "json")
+        else:
+            formats = _resolve_formats(args, console)
         config = PipelineConfig(
             voices_dir=args.voices_dir,
             output_dir=args.output_dir,
@@ -256,6 +272,7 @@ def main(argv: list[str] | None = None) -> int:
             api_base_url=args.api_base_url,
             enhance_audio=not args.no_enhance,
             api_timeout_sec=args.api_timeout,
+            step=step,
         )
         run_pipeline(config=config, console=console)
     except Exception as exc:
